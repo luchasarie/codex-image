@@ -130,7 +130,7 @@ Every image here, including the banner, came from `codex-image` in one shot, wit
 <tr><td rowspan="3"><b>Trust</b></td>
 <td>Token allowlist</td><td>The bearer token is only ever sent to <code>chatgpt.com</code>. Any other <code>CODEX_IMAGE_BASE_URL</code> is refused</td></tr>
 <tr><td>Doctor</td><td><code>--doctor</code> checks login, ImageMagick, tesseract, endpoint, quota and which agents have the skill installed</td></tr>
-<tr><td>Tests + CI</td><td>129 offline tests against a mock backend, run on Linux, macOS and Windows with Python 3.9 and 3.13</td></tr>
+<tr><td>Tests + CI</td><td>181 offline tests against a mock backend, run on Linux, macOS and Windows with Python 3.9 and 3.13</td></tr>
 </table>
 
 ## How it compares
