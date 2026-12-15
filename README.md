@@ -228,6 +228,8 @@ For any other MCP client, add this to its config:
 
 Tools: `generate_image` (prompt, output, aspect, size, preset, export, n, transparent, images), `image_usage` and `why_image`. Each image comes back as JSON plus an inline JPEG preview.
 
+The tool arguments come from a model that untrusted text can steer, so the server validates their types and restricts them: `output` and local `images` paths must resolve inside the server's working directory (or `CODEX_IMAGE_MCP_ROOT`), and image URLs must be `https` and resolve only to public addresses (private, loopback and link-local hosts are refused). Set `CODEX_IMAGE_MCP_UNRESTRICTED=1` to lift the path and URL limits.
+
 ### Let your agent install it
 
 Paste this into Claude Code, Cursor, opencode, Hermes or any agent with a shell:
@@ -408,7 +410,7 @@ With `--json`:
 | Code | Meaning | `--json` error |
 |---|---|---|
 | 0 | ok | |
-| 1 | failure | `E_BAD_INPUT`, `E_NETWORK`, `E_TIMEOUT`, `E_HTTP`, `E_INTERNAL` |
+| 1 | failure, including usage errors (bad flags) | `E_BAD_INPUT`, `E_NETWORK`, `E_TIMEOUT`, `E_HTTP`, `E_INTERNAL` |
 | 2 | some `-n` variants failed | |
 | 3 | auth problem: run `codex login` | `E_AUTH` |
 | 4 | usage limit hit (HTTP 429): wait for the reset shown | `E_QUOTA` |
@@ -431,6 +433,8 @@ Put a `.codex-image.json` at your repo root, and every agent and every session g
 
 Reference images are attached as style-only inputs. `--dry-run` shows exactly what gets added, and `--no-style` turns it off for one call.
 
+The file can come from a cloned repo, so `references` and `output_dir` must resolve inside the folder that holds `.codex-image.json`. Absolute paths, `~`, `..` escapes and URLs are refused with a note unless you set `CODEX_IMAGE_STYLE_TRUST=1`.
+
 ### History and provenance
 
 Every image gets a line in `~/.cache/codex-image/history.jsonl` with: ID, prompt, final prompt, flags, input and output hashes, sizes, timing, request ID, quota headers, parent and depth for edit chains, and status. PNGs carry the same record in an `iTXt` chunk (`codex-image`), plus `Software` and `DigitalSourceType` (IPTC `trainedAlgorithmicMedia`) text chunks. JPEG and WebP files get a comment via ImageMagick.
@@ -446,6 +450,9 @@ Every image gets a line in `~/.cache/codex-image/history.jsonl` with: ID, prompt
 | `CODEX_IMAGE_MAX_QUOTA_PCT` | unset | Refuse when the last known usage is at or above this percent |
 | `CODEX_IMAGE_API_PRICE` | `0.211` | USD per image for the API-equivalent estimate (gpt-image-2 high, 1024²) |
 | `CODEX_IMAGE_LINT_IGNORE` | unset | Lint codes to silence: `filler shape quote short transparent-bg green` |
+| `CODEX_IMAGE_STYLE_TRUST` | unset | `1` lets `.codex-image.json` reference files and write to `output_dir` outside its own folder, and use URLs |
+| `CODEX_IMAGE_MCP_ROOT` | server's working directory | Folder that MCP `output` and local `images` paths must stay inside |
+| `CODEX_IMAGE_MCP_UNRESTRICTED` | unset | `1` turns off the MCP path and URL restrictions |
 | `XDG_CACHE_HOME` | `~/.cache` | History, previews, sheets and the gallery |
 
 ## What the backend does
@@ -457,6 +464,7 @@ None of this is documented. It was measured by sending real requests:
 - **Every response carries quota headers**, even an empty request: `x-codex-primary-used-percent`, the window length (7 days on the plans tested) and the reset time. `--usage` and `--doctor` read them for free.
 - **Speed:** about 15–30 s for a new image and longer for edits. `-n` variants run in parallel.
 - **Limits:** HTTP 429 means the usage window is used up. The CLI exits 4 with the reset time instead of retrying.
+- **Retries:** a generation that reached the server may already be billed, so the CLI retries at most once, only after HTTP 500/503 or a connection failure before anything was sent (it prints `retrying once (HTTP 503)`). 502/504, resets and read errors are not retried: check `--usage`, then rerun yourself.
 - **For 4K or print:** generate at the right aspect ratio, then upscale with a dedicated tool.
 
 ## Troubleshooting
@@ -475,6 +483,8 @@ None of this is documented. It was measured by sending real requests:
 | `text=MISSING` | Shorten and quote the text, or spell the word letter by letter. Very large display type can also fool OCR, so look at the image with `--inspect` |
 | `ImageMagick not found` | `brew install imagemagick` / `sudo apt install imagemagick` / `winget install ImageMagick.ImageMagick` |
 | `refusing to send the token to …` | `CODEX_IMAGE_BASE_URL` points to a host other than chatgpt.com. Unset it, or set `CODEX_IMAGE_ALLOW_ANY_HOST=1` if you really mean it |
+| `post-processing failed` / `raw image saved: …` | The image was generated but converting it failed (usually ImageMagick). The raw PNG is kept under `~/.cache/codex-image/raw/`; the path is in the error and the history record |
+| `… exists, skipped` warning | Derived files (`--export`, `--web`, `--icon-set`) never overwrite without `--force`; rename or delete them, or add `--force` |
 | `codex-image: command not found` | Add `~/.local/bin` to your PATH, then open a new shell |
 
 ## FAQ

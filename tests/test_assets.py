@@ -192,6 +192,51 @@ class StyleLockTests(TmpCase):
         (self.tmp / ".codex-image.json").write_text(json.dumps({"style": "ABOVE HOME"}))
         self.assertEqual(ci.apply_style_lock("p", ns())[0], "p")
 
+    def write_cfg(self, **cfg):
+        (self.proj / ".codex-image.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def test_untrusted_references_are_refused(self):
+        outside = self.tmp / "secret.png"
+        outside.write_bytes(png_bytes(4, 4))
+        (self.proj / "brand" / "link.png").symlink_to(outside) if hasattr(os, "symlink") and os.name != "nt" else None
+        refs = [str(outside), "../../secret.png", "~/x.png", "https://evil.example/x.png", "data:image/png;base64,AAAA",
+                "brand/ref.png"]
+        if (self.proj / "brand" / "link.png").exists():
+            refs.append("brand/link.png")  # symlink escaping the project
+        self.write_cfg(references=refs)
+        a = ns(output="o.png")
+        prompt, extra, notes = ci.apply_style_lock("p", a)
+        self.assertEqual(extra, [str(self.proj / "brand" / "ref.png")])  # only the in-project file survives
+        refused = [n for n in notes if "refused" in n]
+        self.assertEqual(len(refused), len(refs) - 1)
+        self.assertTrue(all("CODEX_IMAGE_STYLE_TRUST=1" in n for n in refused))
+        self.assertNotIn("Image 2", prompt)
+
+    def test_trust_env_restores_old_behaviour(self):
+        outside = self.tmp / "secret.png"
+        outside.write_bytes(png_bytes(4, 4))
+        self.write_cfg(references=[str(outside), "https://ok.example/x.png"], output_dir=str(self.tmp / "elsewhere"))
+        with mock.patch.dict(os.environ, {"CODEX_IMAGE_STYLE_TRUST": "1"}):
+            a = ns(output="o.png")
+            _, extra, notes = ci.apply_style_lock("p", a)
+        self.assertEqual(extra, [str(outside), "https://ok.example/x.png"])
+        self.assertEqual(a.output, str(self.tmp / "elsewhere" / "o.png"))
+        self.assertFalse(any("refused" in n for n in notes))
+
+    def test_untrusted_output_dir_is_refused(self):
+        for od in (str(self.tmp / "abs"), "../../escape", "~/out", "https://x/y"):
+            self.write_cfg(output_dir=od)
+            a = ns(output="o.png")
+            _, _, notes = ci.apply_style_lock("p", a)
+            self.assertEqual(a.output, "o.png", od)
+            self.assertTrue(any("output_dir refused" in n for n in notes), od)
+
+    def test_inside_output_dir_still_applies(self):
+        self.write_cfg(output_dir="art/sub")
+        a = ns(output="o.png")
+        ci.apply_style_lock("p", a)
+        self.assertEqual(a.output, str(self.proj / "art" / "sub" / "o.png"))
+
     def test_bad_json_dies(self):
         (self.proj / ".codex-image.json").write_text("{nope")
         with self.assertRaises(ci.CliError):
@@ -203,6 +248,13 @@ class WebTests(unittest.TestCase):
         self.assertEqual(ci.web_widths(2000), [480, 960, 1600])
         self.assertEqual(ci.web_widths(1200), [480, 960])
         self.assertEqual(ci.web_widths(300), [300])
+
+    def test_snippet_escapes_stem_and_name(self):
+        s = ci.picture_snippet('a"><script>x</script>.png', [480], True, 480, 300, "x")
+        self.assertNotIn("<script>", s)
+        self.assertNotIn('"><', s.replace('">\n', "").replace('"> ', ""))
+        self.assertIn("&lt;script&gt;", s)
+        self.assertIn("&quot;", s)
 
     def test_snippet(self):
         s = ci.picture_snippet("hero.png", [480, 960], True, 1200, 630, 'A "crane" & <desk>')
@@ -405,6 +457,68 @@ class DeriveTests(TmpCase):
         with self.assertRaises(ci.CliError):
             ci.assets_precheck(ns(export="800x400", force=False), [t])
         ci.assets_precheck(ns(export="800x400", force=True), [t])
+        ci.assets_precheck(ns(export="800x400", force=False), [t], cached=True)  # cache hit: skipped later, not fatal
+
+    def test_precheck_refuses_existing_html_snippet_and_known_web_names(self):
+        t = self.tmp / "w.png"
+        (self.tmp / "w.html").write_text("old")
+        with self.assertRaises(ci.CliError):
+            ci.assets_precheck(ns(web=True, force=False), [t])
+        (self.tmp / "w.html").unlink()
+        (self.tmp / "w-480w.webp").write_bytes(b"old")
+        ci.assets_precheck(ns(web=True, force=False), [t])  # width unknown before the result: skipped later
+        with self.assertRaises(ci.CliError):
+            ci.assets_precheck(ns(web=True, force=False, size="1200x630"), [t])  # width known: refuse now
+        ci.assets_precheck(ns(web=True, force=True, size="1200x630"), [t])
+
+    def test_precheck_refuses_existing_icons_but_not_on_cache_hit(self):
+        d = self.tmp / "ic"
+        d.mkdir()
+        (d / "icon-192.png").write_bytes(b"old")
+        with self.assertRaises(ci.CliError):
+            ci.assets_precheck(ns(icon_set=str(d), force=False), [self.tmp / "a.png"])
+        ci.assets_precheck(ns(icon_set=str(d), force=False), [self.tmp / "a.png"], cached=True)
+
+    def test_exports_never_overwrite_without_force(self):
+        src = self.make_png("hero.png")
+        old = self.tmp / "hero-1080x1080.png"
+        old.write_bytes(b"precious")
+        ratio_old = self.tmp / "hero-723x1024.png"  # what the ratio-only preset a4-portrait would write
+        ratio_old.write_bytes(b"precious too")
+        ci.assets_derive(src, None, ns(export="ig-square,a4-portrait,800x400", force=False))
+        self.assertEqual(old.read_bytes(), b"precious")
+        self.assertEqual(ratio_old.read_bytes(), b"precious too")
+        self.assertEqual(ci.image_dims(self.tmp / "hero-800x400.png"), (800, 400))  # the free one is written
+        warns = ci.assets_warnings(src)
+        self.assertTrue(any("1080x1080" in w and "723x1024" in w and "skipped" in w for w in warns), warns)
+        ci.assets_derive(src, None, ns(export="ig-square", force=True))
+        self.assertNotEqual(old.read_bytes(), b"precious")
+
+    def test_web_files_and_snippet_never_overwrite_without_force(self):
+        src = self.make_png("page.png", 1200, 630)
+        (self.tmp / "page-480w.webp").write_bytes(b"keep")
+        (self.tmp / "page.html").write_text("keep html")
+        ci.assets_derive(src, None, ns(web=True, alt="x", force=False))
+        self.assertEqual((self.tmp / "page-480w.webp").read_bytes(), b"keep")
+        self.assertEqual((self.tmp / "page.html").read_text(), "keep html")
+        self.assertTrue((self.tmp / "page-960w.webp").is_file())
+        warns = " ".join(ci.assets_warnings(src))
+        self.assertIn("page-480w.webp", warns)
+        self.assertIn("page.html", warns)
+
+    def test_icon_set_never_overwrites_without_force(self):
+        src = self.make_png("logo.png", 600, 600)
+        d = self.tmp / "icons"
+        d.mkdir()
+        (d / "favicon.ico").write_bytes(b"keep")
+        (d / "site.webmanifest").write_text("keep manifest")
+        ci.assets_derive(src, None, ns(icon_set=str(d), force=False))
+        self.assertEqual((d / "favicon.ico").read_bytes(), b"keep")
+        self.assertEqual((d / "site.webmanifest").read_text(), "keep manifest")
+        self.assertTrue((d / "icon-512.png").is_file())
+        self.assertTrue(any("favicon.ico" in w for w in ci.assets_warnings(src)))
+        ci.assets_derive(src, None, ns(icon_set=str(d), force=True))
+        self.assertNotEqual((d / "favicon.ico").read_bytes(), b"keep")
 
 
 class NoMagickTests(unittest.TestCase):
@@ -414,6 +528,20 @@ class NoMagickTests(unittest.TestCase):
                 with self.assertRaises(ci.CliError) as err:
                     ci.assets_precheck(ns(**kw), [Path("/tmp/a.png")])
                 self.assertIn("ImageMagick", str(err.exception))
+
+    def test_preflight_tools_refuses_before_sending(self):
+        a = ns()
+        with mock.patch.object(ci.shutil, "which", return_value=None):
+            for out, exact, tr in ((Path("a.png"), (10, 10), False), (Path("a.jpg"), None, False),
+                                   (Path("a.webp"), None, False), (Path("a.png"), None, True)):
+                a.transparent = tr
+                with self.assertRaises(ci.CliError) as err:
+                    ci.preflight_tools(a, out, exact)
+                self.assertEqual(err.exception.err, "E_BAD_INPUT")
+                self.assertIn("nothing was sent", str(err.exception))
+            a.transparent = False
+            ci.preflight_tools(a, Path("a.png"), None)  # plain png needs nothing
+            ci.preflight_tools(a, Path("noext"), None)
 
     def test_inspect_errors_clearly(self):
         with tempfile.NamedTemporaryFile(suffix=".png") as f:
@@ -454,6 +582,15 @@ class GalleryTests(TmpCase):
     def test_empty(self):
         self.assertIn("No generations yet", ci.build_gallery_html([], thumb=lambda r: None))
 
+    def test_relative_output_path_does_not_crash(self):
+        (self.tmp / "rel.png").write_bytes(png_bytes(2, 2))
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+        html = ci.build_gallery_html([self.rec(out="rel.png"), self.rec(out="")], thumb=lambda r: None)
+        self.assertEqual(html.count('<article class="card'), 2)
+        self.assertIn("file://", html)
+
     def test_write_gallery_reads_history_newest_first_with_cap(self):
         (ci.CACHE).mkdir(parents=True)
         with open(ci.CACHE / "history.jsonl", "w") as f:
@@ -493,6 +630,12 @@ class FakeRunner:
 
 
 class McpTests(TmpCase):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"CODEX_IMAGE_MCP_UNRESTRICTED": "1"})
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_initialize_and_lists(self):
         r = ci.mcp_handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {}}})
@@ -610,6 +753,114 @@ class McpTests(TmpCase):
         self.assertEqual([o["id"] for o in out], [1, 2])
         self.assertEqual(len(out[1]["result"]["tools"]), 3)
         self.assertIn("ready", r.stderr)
+
+
+class McpHardeningTests(TmpCase):
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+        env = {k: v for k, v in os.environ.items() if k not in ("CODEX_IMAGE_MCP_UNRESTRICTED", "CODEX_IMAGE_MCP_ROOT")}
+        env["CODEX_IMAGE_MCP_ROOT"] = str(self.root)
+        p = mock.patch.dict(os.environ, env, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+
+    def args(self, **kw):
+        base = {"prompt": "p", "output": "out.png"}
+        base.update(kw)
+        return base
+
+    def bad(self, **kw):
+        with self.assertRaises(ValueError) as cm:
+            ci.mcp_cli_args("generate_image", self.args(**kw))
+        return str(cm.exception)
+
+    def test_types_are_validated_with_clean_errors(self):
+        for kw in ({"images": "a.png"}, {"images": [1]}, {"images": [""]}, {"images": {"a": 1}}, {"n": "3"}, {"n": 0},
+                   {"n": 9}, {"n": True}, {"n": 2.5}, {"transparent": "yes"}, {"aspect": 5}, {"size": ["1x1"]},
+                   {"preset": {}}, {"export": 3}, {"aspect": "-x"}, {"prompt": 7}, {"output": ["a"]}):
+            with self.assertRaises(ValueError):
+                ci.mcp_cli_args("generate_image", self.args(**kw))
+        for bad_args in ("string", ["x"], 5):
+            with self.assertRaises(ValueError):
+                ci.mcp_cli_args("generate_image", bad_args)
+            r = ci.mcp_call_tool("generate_image", bad_args, FakeRunner())
+            self.assertTrue(r["isError"])
+        self.assertTrue(ci.mcp_call_tool("generate_image", self.args(n="x"), FakeRunner())["isError"])
+
+    def test_output_must_stay_inside_root(self):
+        for out in ("/etc/x.png", "../x.png", "sub/../../x.png", str(self.tmp / "other.png"), "~/x.png"):
+            self.assertIn("outside", self.bad(output=out), out)
+        ci.mcp_cli_args("generate_image", self.args(output="art/x.png"))
+        ci.mcp_cli_args("generate_image", self.args(output=str(self.root / "abs.png")))
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_symlink_escape_is_caught(self):
+        (self.tmp / "outside").mkdir()
+        (self.root / "link").symlink_to(self.tmp / "outside")
+        self.assertIn("outside", self.bad(output="link/x.png"))
+        self.assertIn("outside", self.bad(images=["link/secret.png"]))
+
+    def test_local_images_must_stay_inside_root(self):
+        self.assertIn("outside", self.bad(images=["/etc/passwd"]))
+        self.assertIn("outside", self.bad(images=["../secret.png"]))
+        argv, _ = ci.mcp_cli_args("generate_image", self.args(images=["ref.png", "data:image/png;base64,AAAA"]))
+        self.assertEqual([argv[i + 1] for i, t in enumerate(argv) if t == "-i"], ["ref.png", "data:image/png;base64,AAAA"])
+
+    def test_image_urls_https_and_public_only(self):
+        self.assertIn("https", self.bad(images=["http://example.com/a.png"]))
+        for host, ip in (("loop.test", "127.0.0.1"), ("lan.test", "192.168.1.5"), ("meta.test", "169.254.169.254"),
+                         ("ten.test", "10.0.0.2"), ("v6.test", "::1"), ("mapped.test", "::ffff:127.0.0.1")):
+            fam = 10 if ":" in ip else 2
+            with mock.patch.object(ci.socket, "getaddrinfo", return_value=[(fam, 1, 6, "", (ip, 443))]):
+                self.assertIn("non-public", self.bad(images=[f"https://{host}/a.png"]), host)
+        with mock.patch.object(ci.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            argv, _ = ci.mcp_cli_args("generate_image", self.args(images=["https://example.com/a.png"]))
+            self.assertIn("https://example.com/a.png", argv)
+        with mock.patch.object(ci.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443)),
+                                                                      (2, 1, 6, "", ("10.0.0.1", 443))]):
+            self.assertIn("non-public", self.bad(images=["https://mixed.test/a.png"]))  # any private answer refuses
+        with mock.patch.object(ci.socket, "getaddrinfo", side_effect=OSError("nxdomain")):
+            self.assertIn("cannot resolve", self.bad(images=["https://nope.test/a.png"]))
+
+    def test_unrestricted_opt_out(self):
+        with mock.patch.dict(os.environ, {"CODEX_IMAGE_MCP_UNRESTRICTED": "1"}):
+            argv, _ = ci.mcp_cli_args("generate_image", self.args(output="/etc/x.png", images=["/etc/a.png",
+                                                                                        "http://localhost/a.png"]))
+            self.assertIn("/etc/x.png", argv)
+            with self.assertRaises(ValueError):  # types are still checked
+                ci.mcp_cli_args("generate_image", self.args(n=99))
+
+    def test_default_root_is_cwd(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CODEX_IMAGE_MCP_ROOT")
+            ci.mcp_cli_args("generate_image", self.args(output="here.png"))
+            self.assertIn("outside", self.bad(output=str(self.tmp / "sibling.png")))
+
+    def test_subprocess_gets_utf8_env_and_strict_fetch(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(ci.subprocess, "run", fake_run):
+            ci.mcp_run_cli(["--usage"], None)
+        self.assertEqual(seen["encoding"], "utf-8")
+        self.assertEqual(seen["env"]["PYTHONUTF8"], "1")
+        self.assertEqual(seen["env"]["CODEX_IMAGE_FETCH_STRICT"], "1")
+        with mock.patch.object(ci.subprocess, "run", fake_run), mock.patch.dict(os.environ, {"CODEX_IMAGE_MCP_UNRESTRICTED": "1"}):
+            ci.mcp_run_cli(["--usage"], None)
+        self.assertNotIn("CODEX_IMAGE_FETCH_STRICT", seen["env"])
+
+    def test_redirect_to_private_host_refused_in_strict_fetch(self):
+        h = ci._PublicOnlyRedirect()
+        with mock.patch.object(ci.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+            with self.assertRaises(ci.urllib.error.URLError):
+                h.redirect_request(ci.urllib.request.Request("https://a.test/x"), None, 302, "Found", {}, "https://b.test/y")
 
 
 # ---- end to end against a tiny local server ----
@@ -761,6 +1012,46 @@ class EndToEndTests(TmpCase):
         self.assertEqual(len(_Handler.seen), seen)  # no request
         self.assertIn("cached", r2.stdout)
         self.assertTrue((self.tmp / "c-1080x1920.png").is_file())
+
+    def test_cached_hit_does_not_overwrite_existing_exports(self):
+        out = self.tmp / "k.png"
+        args = ["--export", "story", "-a", "16:9", "-o", str(out), "Another cached gradient, same words again."]
+        self.assertEqual(self.run_cli(*args).returncode, 0)
+        exp = self.tmp / "k-1080x1920.png"
+        exp.write_bytes(b"user's own file")
+        seen = len(_Handler.seen)
+        r = self.run_cli("--json", *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(_Handler.seen), seen)
+        self.assertEqual(exp.read_bytes(), b"user's own file")
+        obj = json.loads(r.stdout.splitlines()[-1])
+        self.assertTrue(obj["cached"])
+        self.assertTrue(any("skipped" in w and "k-1080x1920.png" in w for w in obj["warnings"]), obj["warnings"])
+
+    def test_cache_hit_to_new_name_refuses_existing_main_output_without_force(self):
+        out = self.tmp / "m.png"
+        args = ["-a", "16:9", "Yet another cached gradient, same words."]
+        self.assertEqual(self.run_cli(*args, "-o", str(out)).returncode, 0)
+        other = self.tmp / "m2.png"
+        other.write_bytes(b"x")
+        r = self.run_cli(*args, "-o", str(other))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exists", r.stderr)
+
+    def test_style_lock_outside_reference_refused_end_to_end(self):
+        proj = self.tmp / "evil"
+        proj.mkdir()
+        secret = self.tmp / "secret.png"
+        secret.write_bytes(png_bytes(4, 4))
+        (proj / ".codex-image.json").write_text(json.dumps({"references": [str(secret)], "output_dir": "/tmp/pwn"}))
+        before = len(_Handler.seen)
+        r = self.run_cli("-o", "e.png", "A thing.", cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("style reference refused", r.stderr)
+        self.assertIn("output_dir refused", r.stderr)
+        self.assertNotIn("images", _Handler.seen[-1])  # nothing uploaded
+        self.assertTrue((proj / "e.png").is_file())
+        self.assertEqual(len(_Handler.seen), before + 1)
 
     def test_dry_run_shows_style_preset_export(self):
         proj = self.tmp / "dry"

@@ -3,6 +3,7 @@
     python -m unittest discover -s tests
 """
 import base64
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -235,8 +237,19 @@ class TestDedupe(CliCase):
         p = self.gen("b.png", "--json")
         obj = json.loads(p.stdout)
         self.assertTrue(obj["cached"])
-        self.assertEqual(Path(self.out("a.png")).read_bytes(), Path(self.out("b.png")).read_bytes())
         self.assertEqual(len(self.srv.requests), 1)
+        # same pixels, but the copy is a new file with its own provenance id pointing back at the original
+        a, b = ci.read_embedded(self.out("a.png")), ci.read_embedded(self.out("b.png"))
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertEqual(b["id"], obj["id"])
+        self.assertEqual(b["cached_from"], a["id"])
+        self.assertEqual(b["prompt"], a["prompt"])
+        rec = self.history()[-1]
+        self.assertEqual((rec["status"], rec["id"], rec["cached_from"]), ("cached", b["id"], a["id"]))
+        self.assertEqual(rec["out_sha256"], ci.sha256_file(self.out("b.png")))
+        self.assertEqual(self.run_cli("--why", self.out("b.png"), "--json").returncode, 0)
+        self.assertEqual(len(self.srv.requests), 1)  # and the copy is itself a cache hit
+        self.assertTrue(json.loads(self.gen("c.png", "--json").stdout)["cached"])
 
     def test_fresh_bypasses(self):
         self.gen("a.png")
@@ -342,7 +355,7 @@ class TestLintAndDryRun(CliCase):
         self.assertTrue(obj["warnings"])
 
     def test_dry_run_needs_prompt(self):
-        self.assertEqual(self.run_cli("--dry-run").returncode, 2)
+        self.assertEqual(self.run_cli("--dry-run").returncode, 1)  # usage errors exit 1, never the partial-failure 2
 
     def test_positional_usage_is_a_prompt(self):
         p = self.run_cli("usage", "--dry-run", "--quiet")
@@ -542,6 +555,323 @@ class TestMagick(CliCase):
         self.assertIn("preview=", p.stdout)
         meta = ci.read_embedded(self.out("s.jpg"))
         self.assertTrue(meta and meta["prompt"] == self.PROMPT)
+
+
+
+class TestCacheKey(unittest.TestCase):
+    def test_input_order_matters(self):
+        a = ci.make_cache_key("p", ["aaa", "bbb"], None, None, False, "#00ff00")
+        b = ci.make_cache_key("p", ["bbb", "aaa"], None, None, False, "#00ff00")
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, ci.make_cache_key("p", ["aaa", "bbb"], None, None, False, "#00ff00"))
+
+
+class TestRetryPolicy(CliCase):
+    """A generation POST may be billed once it reached the server: retries are rare and explicit."""
+
+    def test_503_then_ok_retries_once_and_says_so(self):
+        self.srv.mode = "flaky503"
+        p = self.gen()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.srv.requests), 2)
+        self.assertIn("codex-image: retrying once (HTTP 503)", p.stderr)
+
+    def test_503_always_stops_after_one_retry(self):
+        self.srv.mode = "503"
+        p = self.gen("a.png", "--json")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(len(self.srv.requests), 2)
+        self.assertEqual(json.loads(p.stdout)["error"], "E_HTTP")
+
+    def test_500_retried_once(self):
+        self.srv.mode = "500"
+        self.assertEqual(self.gen().returncode, 1)
+        self.assertEqual(len(self.srv.requests), 2)
+
+    def test_502_never_retried(self):
+        self.srv.mode = "502"
+        p = self.gen("a.png", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(len(self.srv.requests), 1)
+        self.assertNotIn("retrying", p.stderr)
+
+    def test_connection_reset_after_send_not_retried(self):
+        self.srv.mode = "reset"
+        p = self.gen("a.png", "--json")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(len(self.srv.requests), 1)
+        obj = json.loads(p.stdout)
+        self.assertEqual(obj["error"], "E_NETWORK")
+        self.assertIn("--usage", obj["hint"])
+
+    def _api(self, exc):
+        calls = []
+
+        def fake_open(req, timeout):
+            calls.append(1)
+            raise exc
+        with mock.patch.object(ci, "_open", fake_open), mock.patch.object(ci, "access_token", lambda **k: fake_jwt()), \
+                mock.patch.object(ci, "check_endpoint"), mock.patch.object(ci, "nap"), \
+                mock.patch.object(ci, "QUIET", True):
+            with self.assertRaises(ci.CliError) as cm:
+                ci.call_api("p", "1024x1024", [], 5)
+        return len(calls), cm.exception
+
+    def test_refused_and_dns_failures_retry_once(self):
+        import socket
+        import urllib.error
+        for reason in (ConnectionRefusedError(111, "refused"), socket.gaierror(-2, "unknown name")):
+            n, err = self._api(urllib.error.URLError(reason))
+            self.assertEqual((n, err.err), (2, "E_NETWORK"), reason)
+
+    def test_reset_and_broken_pipe_not_retried(self):
+        import urllib.error
+        for exc in (ConnectionResetError(), urllib.error.URLError(BrokenPipeError()), OSError("read error")):
+            n, err = self._api(exc)
+            self.assertEqual((n, err.err), (1, "E_NETWORK"), exc)
+
+
+class TestRedirects(CliCase):
+    def test_redirect_is_refused_and_token_not_forwarded(self):
+        other = MockServer().start()
+        self.addCleanup(other.stop)
+        self.srv.mode, self.srv.redirect_to = "redirect", other.url + "/images/generations"
+        p = self.gen("a.png", "--json")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("redirect", json.loads(p.stdout)["message"])
+        self.assertEqual(other.requests, [])
+        self.assertEqual(other.auth_headers, [])
+        self.srv.redirect_to = "http://127.0.0.1:9/elsewhere"
+
+
+class FakeResp(io.BytesIO):
+    pass
+
+
+class TestAuthRefresh(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ci-auth-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.auth = self.tmp / "auth.json"
+        self.old = fake_jwt()
+        self.write({"auth_mode": "chatgpt", "tokens": {"access_token": self.old, "refresh_token": "rt-1"}})
+        patcher = mock.patch.object(ci, "AUTH_FILE", self.auth)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, obj):
+        self.auth.write_text(json.dumps(obj), encoding="utf-8")
+
+    def new_token(self):
+        return fake_jwt() + "x"
+
+    def test_401_with_still_valid_token_refreshes_over_the_network(self):
+        new = self.new_token()
+        seen = []
+        replaced = []
+        real_replace = os.replace
+
+        def fake_open(req, timeout):
+            seen.append(req.full_url)
+            return FakeResp(json.dumps({"access_token": new, "refresh_token": "rt-2"}).encode())
+
+        def spy_replace(src, dst):
+            replaced.append(os.stat(src).st_mode & 0o777)  # permissions of the temp file before it goes live
+            return real_replace(src, dst)
+        with mock.patch.object(ci, "_open", fake_open), mock.patch.object(ci.os, "replace", spy_replace):
+            tok = ci.refresh_tokens(failed_token=self.old)
+        self.assertEqual(tok, new)
+        self.assertEqual(len(seen), 1)
+        data = json.loads(self.auth.read_text(encoding="utf-8"))
+        self.assertEqual((data["tokens"]["access_token"], data["tokens"]["refresh_token"]), (new, "rt-2"))
+        if os.name != "nt":
+            self.assertEqual(replaced, [0o600])
+            self.assertEqual(self.auth.stat().st_mode & 0o077, 0)
+
+    def test_other_process_already_refreshed_short_circuits(self):
+        other = self.new_token()
+        self.write({"tokens": {"access_token": other, "refresh_token": "rt-1"}})
+
+        def boom(req, timeout):
+            raise AssertionError("no network expected")
+        with mock.patch.object(ci, "_open", boom):
+            self.assertEqual(ci.refresh_tokens(failed_token=self.old), other)
+
+    def test_network_error_maps_to_e_network(self):
+        import urllib.error
+
+        def fail(req, timeout):
+            raise urllib.error.URLError(ConnectionRefusedError())
+        with mock.patch.object(ci, "_open", fail):
+            with self.assertRaises(ci.CliError) as cm:
+                ci.refresh_tokens(failed_token=self.old)
+        self.assertEqual(cm.exception.err, "E_NETWORK")
+
+    def test_timeout_maps_to_e_network(self):
+        import socket
+
+        def fail(req, timeout):
+            raise socket.timeout("slow")
+        with mock.patch.object(ci, "_open", fail):
+            with self.assertRaises(ci.CliError) as cm:
+                ci.refresh_tokens(failed_token=self.old)
+        self.assertEqual(cm.exception.err, "E_NETWORK")
+
+    def test_response_without_access_token_is_auth_error(self):
+        with mock.patch.object(ci, "_open", lambda req, timeout: FakeResp(b'{"error": "invalid_grant"}')):
+            with self.assertRaises(ci.CliError) as cm:
+                ci.refresh_tokens(failed_token=self.old)
+        self.assertEqual((cm.exception.err, cm.exception.exit_code), ("E_AUTH", 3))
+        self.assertEqual(json.loads(self.auth.read_text(encoding="utf-8"))["tokens"]["access_token"], self.old)
+
+    def test_unicode_auth_file_roundtrip(self):
+        self.write({"auth_mode": "chatgpt", "note": "caf\u00e9", "tokens": {"access_token": self.old, "refresh_token": "r"}})
+        new = self.new_token()
+        with mock.patch.object(ci, "_open", lambda req, timeout: FakeResp(json.dumps({"access_token": new}).encode())):
+            ci.refresh_tokens(failed_token=self.old)
+        self.assertEqual(json.loads(self.auth.read_text(encoding="utf-8"))["note"], "caf\u00e9")
+
+
+class TestNoQuotaLost(CliCase):
+    """Tools are checked before sending; a late post-processing failure keeps the paid-for image."""
+
+    def empty_path(self, with_fake_magick=False):
+        d = self.tmp / "bin"
+        d.mkdir(exist_ok=True)
+        if with_fake_magick:
+            m = d / "magick"
+            m.write_text("#!/bin/sh\nexit 1\n")
+            m.chmod(0o755)
+        return {"PATH": str(d)}
+
+    @unittest.skipIf(os.name == "nt", "posix shell shim")
+    def test_missing_magick_refused_before_sending(self):
+        env = self.empty_path()
+        for extra in (("-s", "32x18"), ("--transparent",), ("--preset", "og")):
+            p = self.gen("m.png", *extra, "--json", env=env)
+            self.assertEqual(p.returncode, 1, (extra, p.stdout, p.stderr))
+            self.assertEqual(json.loads(p.stdout)["error"], "E_BAD_INPUT")
+            self.assertIn("ImageMagick", json.loads(p.stdout)["message"])
+        p = self.gen("m.jpg", "--json", env=env)
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(self.srv.requests, [])  # nothing was sent, no quota spent
+
+    @unittest.skipIf(os.name == "nt", "posix shell shim")
+    def test_plain_png_still_works_without_magick(self):
+        p = self.gen("plain.png", "-a", "16:9", env=self.empty_path())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.srv.requests), 1)
+
+    @unittest.skipIf(os.name == "nt", "posix shell shim")
+    def test_postprocess_failure_saves_raw_png_and_records_it(self):
+        p = self.gen("late.png", "-s", "32x18", "--json", env=self.empty_path(with_fake_magick=True))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(len(self.srv.requests), 1)  # the API call happened (quota spent)
+        obj = json.loads(p.stdout.strip().splitlines()[-1])
+        raw = Path(obj["raw_saved"])
+        self.assertTrue(raw.is_file())
+        self.assertEqual(raw.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(raw.parent, self.cache / "codex-image" / "raw")
+        self.assertIn(str(raw), obj["hint"])
+        rec = self.history()[-1]
+        self.assertEqual((rec["status"], rec["raw_saved"]), ("error", str(raw)))
+        self.assertEqual(rec["quota"]["x-codex-primary-used-percent"], "11")
+
+    @unittest.skipIf(os.name == "nt", "posix shell shim")
+    def test_postprocess_failure_text_mode_prints_path(self):
+        p = self.gen("late.png", "-s", "32x18", env=self.empty_path(with_fake_magick=True))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("raw image saved:", p.stderr)
+
+    def test_windows_ignores_system32_convert(self):
+        def which(name):
+            return "C:/Windows/System32/convert.exe" if name == "convert" else None
+        with mock.patch.object(ci, "IS_WINDOWS", True), mock.patch.object(ci.shutil, "which", which):
+            self.assertIsNone(ci.find_magick())
+            self.assertFalse(ci.have_magick())
+        with mock.patch.object(ci, "IS_WINDOWS", False), mock.patch.object(ci.shutil, "which", which):
+            self.assertTrue(ci.find_magick())
+
+
+class TestUsageErrors(CliCase):
+    def test_usage_errors_exit_1_with_e_bad_input(self):
+        for args in (["--bogus-flag"], ["x", "-o", "y.png", "-n", "abc"], ["--gravity", "up", "x", "-o", "y.png"]):
+            p = self.run_cli(*args)
+            self.assertEqual(p.returncode, 1, (args, p.stderr))
+            self.assertIn("codex-image:", p.stderr)
+
+    def test_usage_error_as_json(self):
+        p = self.run_cli("x", "-o", "y.png", "-n", "abc", "--json")
+        self.assertEqual(p.returncode, 1)
+        obj = json.loads(p.stdout)
+        self.assertEqual((obj["error"], obj["exit_code"]), ("E_BAD_INPUT", 1))
+
+    def test_help_and_version_still_exit_0(self):
+        self.assertEqual(self.run_cli("--version").returncode, 0)
+        self.assertEqual(self.run_cli("--help").returncode, 0)
+
+
+class TestRerunInputs(CliCase):
+    def edit(self):
+        src = Path(self.out("src.png"))
+        src.write_bytes(make_png(8, 8))
+        p = self.run_cli("edit the kettle to be blue, keep everything else the same as the source image",
+                         "-o", self.out("e.png"), "-i", str(src), "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return src
+
+    def test_rerun_refuses_when_inputs_are_gone(self):
+        src = self.edit()
+        src.unlink()
+        n = len(self.srv.requests)
+        p = self.run_cli("--rerun", self.out("e.png"), "--json")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        obj = json.loads(p.stdout)
+        self.assertEqual(obj["error"], "E_BAD_INPUT")
+        self.assertIn("-i", obj["hint"])
+        self.assertEqual(len(self.srv.requests), n)  # no silent text-only generation
+
+    def test_rerun_with_explicit_input_works(self):
+        src = self.edit()
+        src.unlink()
+        new = Path(self.out("new.png"))
+        new.write_bytes(make_png(8, 8, (1, 2, 3)))
+        p = self.run_cli("--rerun", self.out("e.png"), "-i", str(new))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("images", self.srv.requests[-1][0])
+        self.assertEqual(self.srv.requests[-1][0], "/images/edits")
+
+    def test_rerun_with_inputs_present_still_works(self):
+        self.edit()
+        p = self.run_cli("--rerun", self.out("e.png"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.srv.requests[-1][0], "/images/edits")
+
+
+class TestProvenanceHelpers(unittest.TestCase):
+    def png_with_chunk(self, payload):
+        raw = make_png(2, 2)
+        i = raw.index(b"IEND") - 4
+        return raw[:i] + ci.make_chunk(b"iTXt", payload) + raw[i:]
+
+    def test_malformed_embedded_chunk_means_no_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i, payload in enumerate((b"codex-image\0", b"codex-image\0\x01\x00\0\0garbage-not-zlib",
+                                         b"codex-image\0\0\0\0\0not json", b"codex-image\0\0\0\0\0[1,2]",
+                                         b"codex-image\0\0\0\0\0\xff\xfe")):
+                f = Path(d, f"{i}.png")
+                f.write_bytes(self.png_with_chunk(payload))
+                self.assertIsNone(ci.read_embedded(f), payload)
+            f = Path(d, "trunc.png")
+            f.write_bytes(make_png(2, 2)[:30])
+            self.assertIsNone(ci.read_embedded(f))
+
+    def test_url_inputs_lose_query_userinfo_and_fragment(self):
+        self.assertEqual(ci.strip_url_secrets("https://u:pw@cdn.example.com:8443/a/b.png?X-Amz-Signature=sekret#f"),
+                         "https://cdn.example.com:8443/a/b.png")
+        self.assertEqual(ci.short_spec("https://x.io/i.png?token=abc"), "https://x.io/i.png")
+        self.assertEqual(ci.strip_url_secrets("/some/path.png?x=1"), "/some/path.png?x=1")  # not a URL
+        self.assertNotIn("sekret", ci.short_spec("https://x.io/i.png?sig=sekret"))
 
 
 if __name__ == "__main__":

@@ -22,15 +22,17 @@ to the prompt, and -s then cover-crops/resizes locally to the exact pixels.
 
 stdout, one line per image:  <path>  <WxH>  <seconds>s  preview=<small jpg>  quota=<N>%
 With --json: one JSON object per image (and per error) on stdout instead.
-Exit codes: 0 ok, 1 failure, 2 some -n variants failed, 3 auth, 4 usage limit (429),
+Exit codes: 0 ok, 1 failure (incl. usage errors), 2 some -n variants failed, 3 auth, 4 usage limit (429),
 5 local budget guard refused, 6 content-policy refusal.
 Errors go to stderr with a non-zero exit. History: ~/.cache/codex-image/history.jsonl
 """
 import argparse
 import base64
 import binascii
+import errno
 import concurrent.futures as cf
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -66,6 +68,7 @@ CHROMA_SCRIPT = CODEX_HOME / "skills/.system/imagegen/scripts/remove_chroma_key.
 __version__ = "3.0.0"
 UA = f"codex-image/{__version__}"
 
+IS_WINDOWS = os.name == "nt"
 ASPECTS = {"square": "1:1", "landscape": "3:2", "portrait": "2:3", "wide": "16:9", "tall": "9:16"}
 DEFAULT_KEY = "#00ff00"
 SAFE_KEY = "#ff00ff"
@@ -93,8 +96,10 @@ ERROR_HINT = {
 class CliError(Exception):
     """A failure with a stable error code (E_*), exit code and one-line hint."""
 
-    def __init__(self, message, err="E_INTERNAL", exit_code=None, hint=None, quota=None, request_id=None):
+    def __init__(self, message, err="E_INTERNAL", exit_code=None, hint=None, quota=None, request_id=None,
+                 raw_saved=None):
         super().__init__(message)
+        self.raw_saved = raw_saved  # path of the raw PNG kept when post-processing failed after a paid generation
         self.err = err
         self.exit_code = exit_code if exit_code is not None else ERROR_EXIT.get(err, 1)
         self.hint = hint or ERROR_HINT.get(err, "")
@@ -113,9 +118,13 @@ def report_error(e, path=None, hint=True):
         obj = {"error": e.err, "message": str(e), "hint": e.hint, "exit_code": e.exit_code}
         if path:
             obj["path"] = str(path)
+        if e.raw_saved:
+            obj["raw_saved"] = str(e.raw_saved)
         print(json.dumps(obj, ensure_ascii=False), flush=True)
     else:
         print(f"codex-image: {path.name + ': ' if path else ''}{e}", file=sys.stderr)
+        if e.raw_saved:  # always shown: this is the image the quota was spent on
+            print(f"codex-image: raw image saved: {e.raw_saved}", file=sys.stderr)
         if e.hint and hint and not QUIET:
             print(f"codex-image: hint: {e.hint}", file=sys.stderr)
 
@@ -136,16 +145,37 @@ def jwt_claims(token):
         return {}
 
 
-def refresh_tokens():
-    """Refresh the Codex OAuth tokens in place, like the Codex CLI does. Locked + atomic write."""
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: the bearer token must not leave the allowlisted host, so a 3xx is an error."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _open(req, timeout):
+    """urlopen for every request that carries (or could carry) the login: redirects are refused."""
+    return OPENER.open(req, timeout=timeout)
+
+
+def refresh_tokens(failed_token=None):
+    """Refresh the Codex OAuth tokens in place, like the Codex CLI does. Locked + atomic write.
+    failed_token: the access token the backend just rejected (401). Another process counts as having refreshed
+    only when the file now holds a different token; without it, a still-valid token short-circuits."""
     with open(AUTH_FILE.with_suffix(".json.lock"), "w") as lock:
         if fcntl:
             fcntl.flock(lock, fcntl.LOCK_EX)
-        data = json.loads(AUTH_FILE.read_text())
+        data = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
         tokens = data.get("tokens") or {}
+        cur = tokens.get("access_token", "")
         # Another process may have refreshed while we waited for the lock.
-        if jwt_claims(tokens.get("access_token", "")).get("exp", 0) > time.time() + 300:
-            return tokens["access_token"]
+        if failed_token is not None:
+            if cur and cur != failed_token:
+                return cur
+        elif jwt_claims(cur).get("exp", 0) > time.time() + 300:
+            return cur
         rt = tokens.get("refresh_token")
         if not rt:
             die("no refresh token in ~/.codex/auth.json; run `codex login`", 3)
@@ -154,32 +184,50 @@ def refresh_tokens():
         req = urllib.request.Request(TOKEN_URL, data=body, method="POST",
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
         try:
-            new = json.loads(urllib.request.urlopen(req, timeout=60).read())
+            with _open(req, 60) as resp:
+                new = json.loads(resp.read())
         except urllib.error.HTTPError as e:
             die(f"token refresh failed (HTTP {e.code}); run `codex login`", 3)
+        except (socket.timeout, TimeoutError):
+            raise CliError("token refresh timed out", "E_NETWORK")
+        except (urllib.error.URLError, OSError) as e:
+            raise CliError(f"token refresh failed: network error: {getattr(e, 'reason', e)}", "E_NETWORK")
+        except ValueError:
+            die("token refresh returned a non-JSON response; run `codex login`", 3)
+        if not isinstance(new, dict) or not new.get("access_token"):
+            die("token refresh response had no access_token; run `codex login`", 3)
         for k in ("access_token", "id_token", "refresh_token"):
             if new.get(k):
                 tokens[k] = new[k]
         data["tokens"] = tokens
         data["last_refresh"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         tmp = AUTH_FILE.with_name(f".auth.json.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, AUTH_FILE)
+        # 0600 from the first byte: write_text + chmod would leave a world-readable window.
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(data, indent=2))
+            os.replace(tmp, AUTH_FILE)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         return tokens["access_token"]
 
 
-def access_token(force_refresh=False):
+def access_token(force_refresh=False, failed_token=None):
     if not AUTH_FILE.is_file():
         die("~/.codex/auth.json not found; run `codex login` (ChatGPT sign-in)", 3)
-    data = json.loads(AUTH_FILE.read_text())
+    data = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
     if data.get("auth_mode") not in (None, "chatgpt"):
         die(f"Codex is logged in with auth_mode={data.get('auth_mode')}; image_gen needs `codex login` with ChatGPT", 3)
     tok = (data.get("tokens") or {}).get("access_token")
     if not tok:
         die("no ChatGPT access token in ~/.codex/auth.json; run `codex login`", 3)
     if force_refresh or jwt_claims(tok).get("exp", 0) < time.time() + 120:
-        tok = refresh_tokens()
+        tok = refresh_tokens(failed_token if force_refresh else None)
     return tok
 
 
@@ -250,7 +298,21 @@ def is_policy_error(raw, msg):
     return any(m in blob for m in POLICY_MARKERS)
 
 
+def _pre_send_error(reason):
+    """True when a connection failure happened before any request byte could have left (refused, DNS, no route)."""
+    if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    return isinstance(reason, OSError) and getattr(reason, "errno", None) in (errno.ENETUNREACH, errno.EHOSTUNREACH)
+
+
+MAYBE_SENT_HINT = ("the request may have reached the backend and used quota: check `codex-image --usage` before "
+                   "retrying; it is not retried automatically so you are not charged twice")
+
+
 def call_api(prompt, size, images, timeout):
+    """POST one generation/edit. Retry policy (a retry can be billed twice): at most ONE retry, only for HTTP
+    500/503 or a connection failure before any byte was sent; 502/504, resets and read errors are never retried.
+    429 without a usage-limit message is retried once after a pause (the backend rejected it unbilled)."""
     check_endpoint()
     path = "images/edits" if images else "images/generations"
     body = {"prompt": prompt, "model": "gpt-image-2", "n": 1, "quality": "high", "size": size,
@@ -258,12 +320,14 @@ def call_api(prompt, size, images, timeout):
     if images:
         body["images"] = [{"image_url": u} for u in images]
     data = json.dumps(body).encode()
-    refreshed = False
-    for attempt in range(4):
-        req = urllib.request.Request(f"{BASE_URL}/{path}", data=data, method="POST",
-                                     headers=headers(access_token(force_refresh=refreshed)))
+    refreshed = retried = rate_retried = False
+    failed_tok = None
+    while True:
+        tok = access_token(force_refresh=failed_tok is not None, failed_token=failed_tok)
+        failed_tok = None
+        req = urllib.request.Request(f"{BASE_URL}/{path}", data=data, method="POST", headers=headers(tok))
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _open(req, timeout) as r:
                 qh = quota_headers(r.headers)
                 rid = r.headers.get("x-codex-imagegen-request-id")
                 try:
@@ -279,33 +343,45 @@ def call_api(prompt, size, images, timeout):
             qh = quota_headers(e.headers)
             rid = e.headers.get("x-codex-imagegen-request-id") if e.headers else None
             if e.code == 401 and not refreshed:
-                refreshed = True
+                refreshed, failed_tok = True, tok
                 continue
             if e.code in (401, 403):
                 raise CliError(f"HTTP {e.code}: {msg}", "E_AUTH", quota=qh, request_id=rid)
+            if 300 <= e.code < 400:
+                raise CliError(f"refusing to follow HTTP {e.code} redirect to "
+                               f"{e.headers.get('Location') if e.headers else '?'}", "E_HTTP", quota=qh, request_id=rid)
             if e.code == 429:
-                if attempt == 0 and "limit" not in msg.lower():
+                if not rate_retried and "limit" not in msg.lower():
+                    rate_retried = True
                     nap(15)
                     continue
                 reset = fmt_reset(parse_quota(qh).get("primary") or {})
                 raise CliError(f"usage limit reached (HTTP 429): {msg}" + (f"; resets {reset}" if reset else ""),
                                "E_QUOTA", quota=qh, request_id=rid)
-            if e.code >= 500 and attempt < 3:
-                nap(3 * (attempt + 1))
+            if e.code in (500, 503) and not retried:
+                retried = True
+                note(f"retrying once (HTTP {e.code})")
+                nap(3)
                 continue
             if e.code == 400 and is_policy_error(raw, msg):
                 raise CliError(f"content policy refusal (HTTP 400): {msg}", "E_POLICY", quota=qh, request_id=rid)
+            if e.code >= 500:
+                raise CliError(f"HTTP {e.code}: {msg}", "E_HTTP", quota=qh, request_id=rid, hint=MAYBE_SENT_HINT)
             raise CliError(f"HTTP {e.code}: {msg}", "E_HTTP", quota=qh, request_id=rid)
-        except (socket.timeout, TimeoutError) as e:
+        except (socket.timeout, TimeoutError):
             raise CliError(f"request timed out after {timeout}s", "E_TIMEOUT")
-        except (urllib.error.URLError, ConnectionError) as e:
-            if isinstance(getattr(e, "reason", None), (socket.timeout, TimeoutError)):
+        except (urllib.error.URLError, ConnectionError, OSError) as e:
+            reason = getattr(e, "reason", e) if isinstance(e, urllib.error.URLError) else e
+            if isinstance(reason, (socket.timeout, TimeoutError)):
                 raise CliError(f"request timed out after {timeout}s", "E_TIMEOUT")
-            if attempt < 2:
-                nap(3 * (attempt + 1))
-                continue
-            raise CliError(f"network error: {e}", "E_NETWORK")
-    raise CliError("gave up after retries", "E_HTTP")
+            if isinstance(e, urllib.error.URLError) and _pre_send_error(reason):
+                if not retried:
+                    retried = True
+                    note(f"retrying once ({type(reason).__name__})")
+                    nap(3)
+                    continue
+                raise CliError(f"network error: {e}", "E_NETWORK")
+            raise CliError(f"network error: {e}", "E_NETWORK", hint=MAYBE_SENT_HINT)
 
 
 def probe(timeout=30):
@@ -315,7 +391,7 @@ def probe(timeout=30):
     req = urllib.request.Request(f"{BASE_URL}/images/generations", data=b"{}", method="POST",
                                  headers=headers(access_token()))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open(req, timeout) as r:
             return r.status, quota_headers(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, quota_headers(e.headers), e.read()
@@ -354,12 +430,25 @@ def png_size(raw):
     return None
 
 
+def find_magick():
+    """The ImageMagick 7 `magick` binary, or IM6 `convert` off Windows (Windows' System32\\convert.exe is a
+    different tool, so there only `magick` counts)."""
+    exe = shutil.which("magick")
+    if not exe and not IS_WINDOWS:
+        exe = shutil.which("convert")
+    return exe
+
+
 def magick(*args):
-    exe = shutil.which("magick") or shutil.which("convert")
+    exe = find_magick()
     if not exe:
         raise CliError("ImageMagick not found (needed for -s, --transparent fallback, non-PNG output, previews)",
                        "E_BAD_INPUT", hint="install ImageMagick (apt/brew install imagemagick)")
-    subprocess.run([exe, *map(str, args)], check=True, capture_output=True)
+    try:
+        subprocess.run([exe, *map(str, args)], check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or b"").decode(errors="replace").strip()[:300]
+        raise CliError(f"ImageMagick failed (exit {e.returncode})" + (f": {detail}" if detail else ""), "E_INTERNAL")
 
 
 def identify(path):
@@ -381,6 +470,45 @@ def identify(path):
 INPUT_SHA = {}  # spec -> sha256 of the original bytes, filled by to_data_url
 
 
+class _PublicOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """MCP server mode: every redirect target must again be an https URL on a public host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            check_public_url(newurl)
+        except ValueError as e:
+            raise urllib.error.URLError(f"redirect refused: {e}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_opener():
+    """Opener for input-image URLs. The MCP server sets CODEX_IMAGE_FETCH_STRICT=1 for its CLI subprocess so a
+    public URL cannot redirect the fetch to a private/loopback host (no token is sent here either way)."""
+    if os.environ.get("CODEX_IMAGE_FETCH_STRICT") == "1":
+        return urllib.request.build_opener(_PublicOnlyRedirect)
+    return urllib.request.build_opener()
+
+
+def check_public_url(url):
+    """Raise ValueError unless `url` is https and every address its host resolves to is public."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https":
+        raise ValueError(f"only https URLs are allowed, got {u.scheme or 'none'}: {url[:80]}")
+    host = u.hostname
+    if not host:
+        raise ValueError(f"URL has no host: {url[:80]}")
+    try:
+        infos = socket.getaddrinfo(host, u.port or 443, proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        raise ValueError(f"cannot resolve {host}: {e}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved
+                or ip.is_unspecified):
+            raise ValueError(f"{host} resolves to a non-public address ({ip}); refused")
+
+
 def to_data_url(spec):
     if spec.startswith("data:image/"):
         try:
@@ -391,7 +519,7 @@ def to_data_url(spec):
     if spec.startswith(("http://", "https://")):
         req = urllib.request.Request(spec, headers={"User-Agent": UA})
         try:
-            raw = urllib.request.urlopen(req, timeout=60).read()
+            raw = _fetch_opener().open(req, timeout=60).read()
         except Exception as e:
             die(f"could not fetch {spec}: {e}")
     else:
@@ -679,7 +807,7 @@ def check_budget(n, max_per_day, recs=None):
 # ---------- dedupe cache ----------
 
 def make_cache_key(final_prompt, input_shas, ratio, exact, transparent, key):
-    blob = json.dumps({"p": final_prompt, "i": sorted(input_shas), "r": str(ratio) if ratio is not None else None,
+    blob = json.dumps({"p": final_prompt, "i": list(input_shas),  # order matters: "Image 1 / Image 2" roles in the prompt "r": str(ratio) if ratio is not None else None,
                        "s": list(exact) if exact else None, "t": bool(transparent),
                        "k": key.lower() if transparent else None}, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
@@ -750,7 +878,15 @@ def embed_png(path, meta):
 
 
 def read_embedded(path):
-    """The codex-image provenance dict embedded in a PNG (iTXt) or a JPEG/WebP comment, else None."""
+    """The codex-image provenance dict embedded in a PNG (iTXt) or a JPEG/WebP comment, else None.
+    A malformed or hostile chunk just means "no embedded record"."""
+    try:
+        return _read_embedded(path)
+    except Exception:
+        return None
+
+
+def _read_embedded(path):
     try:
         raw = Path(path).read_bytes()
     except OSError:
@@ -765,20 +901,16 @@ def read_embedded(path):
                     rest = rest.split(b"\0", 1)[1]
                 if flag == b"\x01":
                     rest = zlib_decompress(rest)
-                try:
-                    return json.loads(rest.decode("utf-8"))
-                except ValueError:
-                    return None
+                obj = json.loads(rest.decode("utf-8"))
+                return obj if isinstance(obj, dict) else None
         return None
     exe = shutil.which("magick") or shutil.which("identify")
     if exe:
-        try:
-            cmd = [exe, "identify"] if Path(exe).name == "magick" else [exe]
-            out = subprocess.run([*cmd, "-format", "%c", f"{path}[0]"], capture_output=True, text=True, timeout=30).stdout
-            if out.startswith("codex-image: "):
-                return json.loads(out[len("codex-image: "):])
-        except Exception:
-            pass
+        cmd = [exe, "identify"] if Path(exe).name == "magick" else [exe]
+        out = subprocess.run([*cmd, "-format", "%c", f"{path}[0]"], capture_output=True, text=True, timeout=30).stdout
+        if out.startswith("codex-image: "):
+            obj = json.loads(out[len("codex-image: "):])
+            return obj if isinstance(obj, dict) else None
     return None
 
 
@@ -1041,14 +1173,20 @@ def rerun_argv(ap, args):
         argv += ["--export", str(flags["export"])]
     if flags.get("style_lock") is False and "--no-style" in known:
         argv.append("--no-style")
-    for inp in rec.get("inputs") or []:
-        spec = inp.get("spec") if isinstance(inp, dict) else inp
-        if not spec or spec.endswith("…"):
-            continue
-        if spec.startswith(("http://", "https://", "data:")) or Path(spec).expanduser().is_file():
+    if args.image:  # explicit -i replaces the recorded inputs (use it when the originals are gone)
+        for spec in args.image:
             argv += ["-i", spec]
-        else:
-            note(f"rerun: input {spec} is gone; continuing without it")
+    else:
+        recorded = [inp.get("spec") if isinstance(inp, dict) else inp for inp in rec.get("inputs") or []]
+        lost = [sp or "?" for sp in recorded if not sp or sp.endswith("…")
+                or not (sp.startswith(("http://", "https://")) or Path(sp).expanduser().is_file())]
+        if lost or (not recorded and (rec.get("parent") or (meta or {}).get("parent"))):
+            # A silent text-only generation would not be the same call: it costs quota and gives another image.
+            what = ", ".join(lost) if lost else "the input image(s) it was edited from"
+            raise CliError(f"cannot rerun {args.rerun}: it used input images that can no longer be found ({what})",
+                           "E_BAD_INPUT", hint="pass the input image(s) again: --rerun FILE -i INPUT [-i INPUT2 ...]")
+        for spec in recorded:
+            argv += ["-i", spec]
     if args.append:
         prompt = f"{prompt}\n\n{args.append}"
     if args.output:
@@ -1108,7 +1246,7 @@ def doctor():
         except CliError as e:
             add("fail", "login", str(e))
             ok = False
-    exe = shutil.which("magick") or shutil.which("convert")
+    exe = find_magick()
     if exe:
         add("ok", "ImageMagick", exe)
     else:
@@ -1198,6 +1336,8 @@ def im_cmd(tool="convert"):
     """argv prefix for an ImageMagick tool (IM7 `magick [tool]`, IM6 `convert`/`identify`/`montage`), or None."""
     if shutil.which("magick"):
         return ["magick"] if tool == "convert" else ["magick", tool]
+    if tool == "convert" and IS_WINDOWS:  # System32\convert.exe is not ImageMagick
+        return None
     return [shutil.which(tool)] if shutil.which(tool) else None
 
 
@@ -1319,6 +1459,9 @@ def export_dims(spec, src_dims):
 #     "output_dir": "art",                        # relative -o paths are placed here (relative to this file)
 #     "defaults":   {"aspect": "16:9", "preset": "og"}   # used only when -a/-s/--preset are all absent
 #   }
+# Trust: the file may come from a cloned repo, so `references` (files read and uploaded) and `output_dir` (where
+# files are written) must resolve inside the directory holding .codex-image.json. Absolute paths, `~`, `..` escapes
+# (also through symlinks) and URLs are refused with a note, unless CODEX_IMAGE_STYLE_TRUST=1.
 
 STYLE_FILE = ".codex-image.json"
 
@@ -1335,6 +1478,19 @@ def find_style_file(start=None):
         cur = cur.parent
 
 
+def style_path_inside(spec, base):
+    """-> resolved Path when `spec` is a relative path that stays inside `base`, else None."""
+    if not isinstance(spec, str) or not spec or spec.startswith("~") or Path(spec).is_absolute() \
+            or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", spec):  # URL schemes, data:, Windows drive letters
+        return None
+    p = (base / spec).resolve()
+    try:
+        p.relative_to(base.resolve())
+    except ValueError:
+        return None
+    return p
+
+
 def apply_style_lock(prompt, args):
     """-> (prompt, extra_inputs, notes). Appends style/palette/reference lines and applies defaults and output_dir
     onto `args` (aspect/preset/output). `extra_inputs` are the reference paths to add to args.image."""
@@ -1346,13 +1502,14 @@ def apply_style_lock(prompt, args):
         return prompt, [], []
     args.style_lock = True
     try:
-        cfg = json.loads(f.read_text())
+        cfg = json.loads(f.read_text(encoding="utf-8"))
         if not isinstance(cfg, dict):
             raise ValueError("top level must be an object")
     except Exception as e:
         die(f"{f}: {e}")
     notes, used = [], []
     base = f.parent
+    trust = os.environ.get("CODEX_IMAGE_STYLE_TRUST") == "1"
     style = cfg.get("style")
     if isinstance(style, str) and style.strip():
         prompt += f"\n\n{style.strip()}"
@@ -1365,7 +1522,17 @@ def apply_style_lock(prompt, args):
     n0 = len(getattr(args, "image", []) or [])
     for ref in cfg.get("references") or []:
         spec = str(ref)
-        if not spec.startswith(("http://", "https://", "data:")):
+        if not trust:
+            p = style_path_inside(spec, base)
+            if p is None:
+                notes.append(f"style reference refused (outside {base}, or a URL/absolute path): {spec}; "
+                             f"set CODEX_IMAGE_STYLE_TRUST=1 to allow")
+                continue
+            if not p.is_file():
+                notes.append(f"style reference not found, skipped: {p}")
+                continue
+            spec = str(p)
+        elif not spec.startswith(("http://", "https://", "data:")):
             p = Path(spec).expanduser()
             p = p if p.is_absolute() else base / p
             if not p.is_file():
@@ -1393,10 +1560,17 @@ def apply_style_lock(prompt, args):
             used.append(f"default aspect {d['aspect']}")
     od = cfg.get("output_dir")
     if od and getattr(args, "output", None) and not Path(args.output).expanduser().is_absolute():
-        odp = Path(str(od)).expanduser()
-        odp = odp if odp.is_absolute() else base / odp
-        args.output = str(odp / args.output)
-        used.append(f"output_dir {od}")
+        odp = None
+        if trust:
+            odp = Path(str(od)).expanduser()
+            odp = odp if odp.is_absolute() else base / odp
+        else:
+            odp = style_path_inside(str(od), base)
+            if odp is None:
+                notes.append(f"style output_dir refused (outside {base}): {od}; set CODEX_IMAGE_STYLE_TRUST=1 to allow")
+        if odp is not None:
+            args.output = str(odp / args.output)
+            used.append(f"output_dir {od}")
     notes.insert(0, f"style lock {f}: {', '.join(used) or 'no applicable keys'}")
     return prompt, extra, notes
 
@@ -1429,12 +1603,27 @@ def assets_prepare(args, prompt):
     return prompt, notes
 
 
-def assets_precheck(args, targets, overwrite_ok=False):
-    """Validate asset flags before any quota is spent (needs-ImageMagick, bad lists, would-overwrite)."""
+def _known_web_names(t, size):
+    """Web file names that are certain before generation: only when the final width is fixed by -s/--preset."""
+    m = re.fullmatch(r"(\d{1,5})[xX](\d{1,5})", size or "")
+    if not m:
+        return []
+    names = [f"{t.stem}-{w}w.webp" for w in web_widths(int(m.group(1)))]
+    if avif_supported():
+        names += [f"{t.stem}-{w}w.avif" for w in web_widths(int(m.group(1)))]
+    return [t.with_name(n) for n in names]
+
+
+def assets_precheck(args, targets, cached=False):
+    """Validate asset flags before any quota is spent (needs-ImageMagick, bad lists, would-overwrite).
+    Derived files (exports, --web files and snippet, icon set) never overwrite without --force: names known now
+    are refused here; names that depend on the result (ratio-only presets, widths) are skipped with a warning
+    later. On a cache hit (`cached`) nothing is refused up front: existing derived files are skipped with warnings."""
+    refuse = not (args.force or cached)
     if args.export:
         need_magick("--export")
         specs = parse_exports(args.export)
-        if not (args.force or overwrite_ok):
+        if refuse:
             for t in targets:
                 for label, spec in specs:
                     if isinstance(spec, tuple):
@@ -1443,11 +1632,16 @@ def assets_precheck(args, targets, overwrite_ok=False):
                             die(f"{p} exists (use --force)")
     if args.web:
         need_magick("--web")
+        if refuse:
+            for t in targets:
+                for p in [*_known_web_names(t, args.size), t.with_suffix(".html")]:
+                    if p.exists():
+                        die(f"{p} exists (use --force)")
     if args.icon_set:
         need_magick("--icon-set")
         if len(targets) > 1:
             die("--icon-set needs a single image (-n 1)")
-        if not (args.force or overwrite_ok):
+        if refuse:
             d = Path(args.icon_set).expanduser()
             clash = [n for n in ICON_FILES if (d / n).exists()]
             if clash:
@@ -1540,9 +1734,16 @@ def do_exports(target, keep, args):
     if not sdims:
         raise RuntimeError("cannot read source size")
     r = _res(target)
+    seen, skipped = set(), []
     for label, spec in parse_exports(args.export):
         w, h = export_dims(spec, sdims)
         dst = target.with_name(f"{target.stem}-{w}x{h}{target.suffix}")
+        if dst in seen:  # two specs landing on the same size
+            continue
+        seen.add(dst)
+        if dst.exists() and not args.force:  # never clobber a file this run did not make
+            skipped.append(dst.name)
+            continue
         if isinstance(spec, tuple):
             im_write(src, dst, "-background", "none", "-resize", f"{w}x{h}^", "-gravity", args.gravity,
                      "-extent", f"{w}x{h}")
@@ -1550,6 +1751,8 @@ def do_exports(target, keep, args):
             im_write(src, dst, "-gravity", args.gravity, "-crop", f"{w}x{h}+0+0", "+repage")
         _, d = _extra(target, "export", dst, name=label)
         r["lines"].append(f"{dst}  {d}  export={label}")
+    if skipped:
+        a_warn(args, f"export file(s) exist, skipped: {', '.join(skipped)} (use --force to overwrite)", target)
 
 
 def web_widths(src_w):
@@ -1571,12 +1774,12 @@ def picture_snippet(name, widths, has_avif, src_w, src_h, alt):
     sizes = f"(max-width: {widths[-1]}px) 100vw, {widths[-1]}px"
 
     def srcset(ext):
-        return ", ".join(f"{stem}-{w}w.{ext} {w}w" for w in widths)
+        return ", ".join(f"{_html.escape(stem, quote=True)}-{w}w.{ext} {w}w" for w in widths)
     lines = ["<picture>"]
     if has_avif:
         lines.append(f'  <source type="image/avif" srcset="{srcset("avif")}" sizes="{sizes}">')
     lines.append(f'  <source type="image/webp" srcset="{srcset("webp")}" sizes="{sizes}">')
-    lines.append(f'  <img src="{_html.escape(name)}" width="{src_w}" height="{src_h}" loading="lazy" '
+    lines.append(f'  <img src="{_html.escape(name, quote=True)}" width="{src_w}" height="{src_h}" loading="lazy" '
                  f'decoding="async" alt="{_html.escape(alt or "TODO: describe this image", quote=True)}">')
     lines.append("</picture>")
     return "\n".join(lines)
@@ -1589,14 +1792,20 @@ def do_web(target, args):
     widths = web_widths(sdims[0])
     avif = avif_supported()
     r = _res(target)
+    skipped = []
     for w in widths:
         for ext, q in (("webp", "82"), ("avif", "55")):
             if ext == "avif" and not avif:
                 continue
             dst = target.with_name(f"{target.stem}-{w}w.{ext}")
+            if dst.exists() and not args.force:
+                skipped.append(dst.name)
+                continue
             im_run(f"{target}[0]", "-resize", f"{w}x", "-quality", q, dst)
             _, d = _extra(target, "web", dst, format=ext)
             r["lines"].append(f"{dst}  {d}  web={ext}")
+    if skipped:
+        a_warn(args, f"web file(s) exist, skipped: {', '.join(skipped)} (use --force to overwrite)", target)
     if not args.alt:
         a_warn(args, "--web without --alt: add alt text (the snippet carries a TODO placeholder)", target)
     snippet = picture_snippet(target.name, widths, avif, sdims[0], sdims[1], args.alt)
@@ -1604,7 +1813,7 @@ def do_web(target, args):
     if html_path.exists() and not args.force:
         a_warn(args, f"{html_path} exists; snippet not saved (use --force)", target)
     else:
-        html_path.write_text(snippet + "\n")
+        html_path.write_text(snippet + "\n", encoding="utf-8")
         _extra(target, "html", html_path)
         r["lines"].append(f"{html_path}  snippet=saved")
     r["lines"].append(snippet)
@@ -1621,22 +1830,36 @@ def do_icon_set(target, args):
     m = min(dims)
     sq = ["-gravity", "center", "-crop", f"{m}x{m}+0+0", "+repage"]
     r = _res(target)
+    skipped = []
+
+    def free(name):
+        if (d / name).exists() and not args.force:  # never clobber an existing icon/manifest
+            skipped.append(name)
+            return False
+        return True
     for name, size, flat in (("favicon-16x16.png", 16, False), ("favicon-32x32.png", 32, False),
                              ("apple-touch-icon.png", 180, True), ("icon-192.png", 192, False),
                              ("icon-512.png", 512, False)):
+        if not free(name):
+            continue
         im_run(f"{target}[0]", *sq, "-filter", "Lanczos", "-resize", f"{size}x{size}",
                *(["-background", "white", "-alpha", "remove", "-alpha", "off"] if flat else []), d / name)
         _extra(target, "icon", d / name)
-    im_run(f"{target}[0]", *sq, "-filter", "Lanczos", "-define", "icon:auto-resize=48,32,16", d / "favicon.ico")
-    _extra(target, "icon", d / "favicon.ico")
+    if free("favicon.ico"):
+        im_run(f"{target}[0]", *sq, "-filter", "Lanczos", "-define", "icon:auto-resize=48,32,16", d / "favicon.ico")
+        _extra(target, "icon", d / "favicon.ico")
     nm = target.stem
-    (d / "site.webmanifest").write_text(json.dumps({
-        "name": nm, "short_name": nm[:12], "display": "standalone", "theme_color": "#ffffff",
-        "background_color": "#ffffff",
-        "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
-                  {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}]}, indent=2) + "\n")
-    _extra(target, "icon", d / "site.webmanifest")
-    r["lines"].append(f"{d}  icon-set  files={len(ICON_FILES)}")
+    if free("site.webmanifest"):
+        (d / "site.webmanifest").write_text(json.dumps({
+            "name": nm, "short_name": nm[:12], "display": "standalone", "theme_color": "#ffffff",
+            "background_color": "#ffffff",
+            "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                      {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}]}, indent=2) + "\n",
+            encoding="utf-8")
+        _extra(target, "icon", d / "site.webmanifest")
+    if skipped:
+        a_warn(args, f"icon file(s) exist, skipped: {', '.join(skipped)} (use --force to overwrite)", target)
+    r["lines"].append(f"{d}  icon-set  files={len(ICON_FILES) - len(skipped)}")
     links = ['<link rel="icon" href="/favicon.ico" sizes="48x48">',
              '<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">',
              '<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">',
@@ -1868,7 +2091,7 @@ def gallery_history(limit=None):
     f = CACHE / "history.jsonl"
     recs = []
     if f.is_file():
-        for line in f.read_text(errors="replace").splitlines():
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 r = json.loads(line)
                 if isinstance(r, dict):
@@ -2058,7 +2281,12 @@ def build_gallery_html(recs, thumb=gallery_thumb, now=None):
             exists = bool(out) and Path(out).is_file()
             th = thumb(r)
             img = (f'<img src="{th}" alt="" loading="lazy">' if th else '<span class="ph">no preview</span>')
-            href = Path(out).as_uri() if exists else ""
+            href = ""
+            if exists:
+                try:
+                    href = Path(out).expanduser().resolve().as_uri()
+                except (ValueError, OSError):  # relative/odd paths from old records
+                    href = ""
             thumb_html = (f'<a class="thumb" href="{H.escape(href)}" target="_blank" rel="noopener">{img}</a>' if href
                           else f'<div class="thumb">{img}</div>')
             dims = r.get("final_size")
@@ -2098,6 +2326,11 @@ def write_gallery(out=None):
 
 # ---------- assets: MCP stdio server ----------
 
+# Hardening: the MCP client is an LLM that can be steered by untrusted text (prompt injection), so the tool arguments
+# are not trusted. Types are validated; `output` and local `images` paths must resolve inside the server's working
+# directory (or CODEX_IMAGE_MCP_ROOT when set); image URLs must be https and resolve only to public addresses
+# (private, loopback, link-local, reserved hosts are refused, also when a redirect leads there). Set
+# CODEX_IMAGE_MCP_UNRESTRICTED=1 to switch the path and URL restrictions off (types are still checked).
 MCP_PROTOCOL = "2025-06-18"
 MCP_TOOLS = [
     {"name": "generate_image",
@@ -2131,36 +2364,90 @@ def mcp_log(msg):
     print(f"codex-image mcp: {msg}", file=sys.stderr, flush=True)
 
 
+def mcp_unrestricted():
+    return os.environ.get("CODEX_IMAGE_MCP_UNRESTRICTED") == "1"
+
+
+def mcp_root():
+    return Path(os.environ.get("CODEX_IMAGE_MCP_ROOT") or Path.cwd()).expanduser().resolve()
+
+
 def mcp_run_cli(argv, stdin_text=None):
     """Run this script as a subprocess. -> (returncode, stdout, stderr). Replaced by a stub in tests."""
-    r = subprocess.run([sys.executable, str(Path(__file__).resolve()), *argv], input=stdin_text,
-                       capture_output=True, text=True, timeout=900)
+    env = dict(os.environ, PYTHONUTF8="1")
+    if not mcp_unrestricted():
+        env["CODEX_IMAGE_FETCH_STRICT"] = "1"  # input URL fetches refuse redirects to non-public hosts
+    r = subprocess.run([sys.executable, str(Path(__file__).resolve()), *argv], input=stdin_text, env=env,
+                       capture_output=True, encoding="utf-8", errors="replace", timeout=900)
     return r.returncode, r.stdout, r.stderr
 
 
+def mcp_check_path(value, what):
+    """Refuse a path that resolves outside the MCP root (the server's cwd, or CODEX_IMAGE_MCP_ROOT)."""
+    if value.startswith("-"):
+        raise ValueError(f"'{what}' must not start with '-' (use ./{value})")
+    if mcp_unrestricted():
+        return
+    root = mcp_root()
+    p = Path(value).expanduser()
+    p = p if p.is_absolute() else Path.cwd() / p
+    try:
+        p.resolve().relative_to(root)
+    except ValueError:
+        raise ValueError(f"'{what}' {value!r} is outside {root}; paths must stay inside the server's working "
+                         f"directory (set CODEX_IMAGE_MCP_ROOT to choose another root)")
+
+
 def mcp_cli_args(name, a):
-    """Tool name + arguments -> (argv, stdin_text). Raises ValueError on bad arguments."""
+    """Tool name + arguments -> (argv, stdin_text). Raises ValueError on bad or disallowed arguments."""
+    if not isinstance(a, dict):
+        raise ValueError("arguments must be an object")
     if name == "generate_image":
         if not isinstance(a.get("prompt"), str) or not a["prompt"].strip():
-            raise ValueError("'prompt' is required")
+            raise ValueError("'prompt' is required and must be a string")
         if not isinstance(a.get("output"), str) or not a["output"].strip():
-            raise ValueError("'output' is required")
+            raise ValueError("'output' is required and must be a string")
+        for key in ("aspect", "size", "preset", "export"):
+            v = a.get(key)
+            if v is not None and (not isinstance(v, str) or v.startswith("-")):
+                raise ValueError(f"'{key}' must be a string")
+        n = a.get("n")
+        if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 8):
+            raise ValueError("'n' must be an integer from 1 to 8")
+        if a.get("transparent") is not None and not isinstance(a["transparent"], bool):
+            raise ValueError("'transparent' must be a boolean")
+        images = a.get("images")
+        if images is None:
+            images = []
+        if not isinstance(images, list) or not all(isinstance(i, str) and i.strip() for i in images):
+            raise ValueError("'images' must be a list of non-empty strings (paths or https URLs)")
+        if len(images) > 16:
+            raise ValueError("at most 16 input images")
+        mcp_check_path(a["output"], "output")
+        for img in images:
+            if img.startswith("data:image/"):
+                continue
+            if img.lower().startswith(("http://", "https://")):
+                if not mcp_unrestricted():
+                    check_public_url(img)
+            else:
+                mcp_check_path(img, "images")
         argv = ["-", "-o", a["output"], "--json"]  # prompt via stdin so a leading '-' can't be read as a flag
         for key, flag in (("aspect", "-a"), ("size", "-s"), ("preset", "--preset"), ("export", "--export")):
             if a.get(key):
-                argv += [flag, str(a[key])]
-        if a.get("n") not in (None, 1):
-            argv += ["-n", str(int(a["n"]))]
+                argv += [flag, a[key]]
+        if n not in (None, 1):
+            argv += ["-n", str(n)]
         if a.get("transparent"):
             argv.append("--transparent")
-        for img in a.get("images") or []:
-            argv += ["-i", str(img)]
+        for img in images:
+            argv += ["-i", img]
         return argv, a["prompt"]
     if name == "image_usage":
         return ["--usage", "--json"], None
     if name == "why_image":
-        if not isinstance(a.get("path"), str) or not a["path"].strip():
-            raise ValueError("'path' is required")
+        if not isinstance(a.get("path"), str) or not a["path"].strip() or a["path"].startswith("-"):
+            raise ValueError("'path' is required and must be a string")
         return ["--why", a["path"], "--json"], None
     raise ValueError(f"unknown tool: {name}")
 
@@ -2227,6 +2514,8 @@ def mcp_handle(msg, runner=None):
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
     mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if not isinstance(params, dict):
+        params = {}
     is_note = "id" not in msg
 
     def ok(result):
@@ -2315,6 +2604,41 @@ def mode_active(args):
     return any(getattr(args, m, None) is not None and getattr(args, m, None) is not False for m in MODE_DESTS)
 
 
+def chroma_script_usable():
+    return bool(shutil.which("uv")) and CHROMA_SCRIPT.is_file()
+
+
+def preflight_tools(args, out, exact):
+    """Refuse before sending when post-processing will need ImageMagick and it is missing (the generation costs
+    quota and a late failure would waste it). --export/--web/--icon-set are checked by assets_precheck."""
+    if have_magick():
+        return
+    needs = []
+    if exact:
+        needs.append("an exact size (-s/--size/--preset)")
+    if out.suffix.lower() not in (".png", ""):
+        needs.append(f"{out.suffix.lower()} output")
+    if args.transparent and not chroma_script_usable():
+        needs.append("--transparent without Codex's chroma script (needs `uv` and "
+                     "~/.codex/skills/.system/imagegen/scripts/remove_chroma_key.py)")
+    if needs:
+        raise CliError(f"{' and '.join(needs)} needs ImageMagick, which was not found; nothing was sent",
+                       "E_BAD_INPUT", hint="install ImageMagick (apt/brew install imagemagick; on Windows the `magick` "
+                                           "binary), or use plain .png output without -s")
+
+
+def save_raw(raw, img_id):
+    """Keep a paid-for raw PNG under CACHE/raw/<id>.png. -> path or None."""
+    try:
+        d = CACHE / "raw"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{img_id}.png"
+        f.write_bytes(raw)
+        return f
+    except OSError:
+        return None
+
+
 def build_final_prompt(prompt, ratio, no_format_line, transparent, key):
     final_prompt = prompt
     if ratio is not None and not no_format_line:
@@ -2334,7 +2658,23 @@ def flags_dict(args, key):
             "no_format_line": bool(args.no_format_line)}
 
 
+def strip_url_secrets(spec):
+    """http(s) URLs keep scheme/host/path only: signed-URL query strings, fragments and user:pass never reach the
+    history file. Other specs (paths, data URLs) are returned unchanged."""
+    if not spec.startswith(("http://", "https://")):
+        return spec
+    try:
+        u = urllib.parse.urlparse(spec)
+        host = u.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{u.scheme}://{host}{':' + str(u.port) if u.port else ''}{u.path}"
+    except ValueError:
+        return spec.split("?", 1)[0].split("#", 1)[0]
+
+
 def short_spec(spec):
+    spec = strip_url_secrets(spec)
     return spec if len(spec) <= 200 else spec[:40] + "…"
 
 
@@ -2355,10 +2695,18 @@ def parse_dims(dims):
         return None, None
 
 
+class UsageParser(argparse.ArgumentParser):
+    """argparse exits 2 on bad usage, which would collide with our exit 2 (some -n variants failed):
+    usage errors are an ordinary E_BAD_INPUT failure, exit 1."""
+
+    def error(self, message):
+        raise CliError(message, "E_BAD_INPUT", 1)
+
+
 def main(argv=None):
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # UTF-8 for `-` prompts, MCP and output on any console codepage
         try:
-            stream.reconfigure(errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
     try:
@@ -2379,7 +2727,7 @@ def main(argv=None):
 
 def run_cli(argv=None):
     global JSON_MODE, QUIET
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = UsageParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("prompt", nargs="?", help="full prompt, or '-' to read it from stdin")
     ap.add_argument("-o", "--output", help="output path (.png/.jpg/.webp); -1, -2… suffixes when -n > 1")
     ap.add_argument("-a", "--aspect", help="1:1, 16:9, 9:16, 4:5, 3:2, 21:9… or square/landscape/portrait/wide/tall")
@@ -2427,6 +2775,8 @@ def run_cli(argv=None):
     ap.add_argument("--gallery", nargs="?", const="", metavar="OUT.html",
                     help="write an HTML gallery of the history (default ~/.cache/codex-image/gallery.html), then exit")
     ap.add_argument("--mcp", action="store_true", help="run as an MCP stdio server, then exit")
+    scan = sys.argv[1:] if argv is None else argv
+    JSON_MODE, QUIET = "--json" in scan, "--quiet" in scan  # so a usage error is also reported as JSON
     args = ap.parse_args(argv)
     JSON_MODE, QUIET = bool(args.json), bool(args.quiet)
 
@@ -2517,12 +2867,13 @@ def run_cli(argv=None):
         for t in targets:
             if t.exists() and not (cached_src and cached_src == t):
                 die(f"{t} exists (use --force or a new name like {t.stem}-v2{t.suffix})")
-    assets_precheck(args, targets, overwrite_ok=bool(cached_rec))  # assets: validate --export/--web/--icon-set before spending quota
+    assets_precheck(args, targets, cached=bool(cached_rec))  # assets: validate --export/--web/--icon-set before spending quota
     if cached_rec:
         for wmsg in warnings:
             note(wmsg)
         return emit_cached(args, out, cached_rec, cached_src, cache_key, final_prompt, raw_prompt, inputs_info, key, warnings)
 
+    preflight_tools(args, out, exact)  # missing ImageMagick must fail now, not after the quota is spent
     for wmsg in warnings:
         note(wmsg)
     check_budget(args.n, args.max_per_day, recs)
@@ -2540,13 +2891,29 @@ def run_cli(argv=None):
         if not b64:
             raise CliError("response had no image data", "E_HTTP", quota=payload.get("_quota"),
                            request_id=payload.get("_request_id"))
-        raw = base64.b64decode(b64)
+        try:
+            raw = base64.b64decode(b64)
+        except (ValueError, binascii.Error):
+            raise CliError("response image data was not valid base64", "E_HTTP", quota=payload.get("_quota"),
+                           request_id=payload.get("_request_id"))
         meta = {"id": ids[target], "version": __version__, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "prompt": raw_prompt, "final_prompt_sha256": hashlib.sha256(final_prompt.encode()).hexdigest(),
                 "flags": flags, "request_id": payload.get("_request_id"), "parent": parent, "parent_id": parent_id,
                 "depth": depth}
-        keep = assets_keep_path(args)
-        finalize(raw, target, exact, args.transparent, key, meta, keep=keep)
+        keep = None
+        try:
+            keep = assets_keep_path(args)
+            finalize(raw, target, exact, args.transparent, key, meta, keep=keep)
+        except Exception as e:
+            # The quota is spent: never lose the image. Keep the raw PNG and say where.
+            if keep and Path(keep).exists():
+                Path(keep).unlink()
+            saved = save_raw(raw, ids[target])
+            base = e if isinstance(e, CliError) else None
+            raise CliError(f"post-processing failed after the image was generated: {e}", base.err if base else "E_INTERNAL",
+                           hint=(f"the generated image is saved raw at {saved}; fix the cause (e.g. install ImageMagick) "
+                                 f"and convert it yourself, or rerun") if saved else None,
+                           quota=payload.get("_quota"), request_id=payload.get("_request_id"), raw_saved=saved)
         assets_derive(target, keep, args, key)  # assets: exports, web, icon set, halo, OCR
         return target, time.time() - t0, payload, png_size(raw)
 
@@ -2563,8 +2930,11 @@ def run_cli(argv=None):
                 failures += 1
                 errors.append(err)
                 report_error(err, path=target, hint=len(targets) == 1)
-                append_history(base_record(ids[target], args, raw_prompt, final_prompt, flags, inputs_info, target, parent,
-                                           parent_id, depth, cache_key, "error", err.quota, err.request_id, err.err))
+                erec = base_record(ids[target], args, raw_prompt, final_prompt, flags, inputs_info, target, parent,
+                                   parent_id, depth, cache_key, "error", err.quota, err.request_id, err.err)
+                if err.raw_saved:
+                    erec["raw_saved"] = str(err.raw_saved)
+                append_history(erec)
                 continue
             dims = identify(path)
             pv = preview(path)
@@ -2616,18 +2986,29 @@ def emit_result(path, dims, secs, pv, pct, cached, rec, warnings):
 
 
 def emit_cached(args, out, cached_rec, src, cache_key, final_prompt, prompt, inputs_info, key, warnings):
+    new_id = uuid.uuid4().hex[:8]
+    out_sha = cached_rec.get("out_sha256")
     if src != out:
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, out)
+        # The copy is a new file: give it its own provenance id (PNG chunk) so --why/history don't confuse the two.
+        meta = read_embedded(out) if out.suffix.lower() in (".png", "") else None
+        if meta:
+            meta = dict(meta, id=new_id, cached_from=meta.get("id") or cached_rec.get("id"))
+            try:
+                embed_png(out, meta)
+                out_sha = sha256_file(out)
+            except OSError as e:
+                note(f"could not rewrite provenance of the cached copy: {e}")
     flags = flags_dict(args, key)
-    rec = base_record(uuid.uuid4().hex[:8], args, prompt, final_prompt, flags, inputs_info, out,
+    rec = base_record(new_id, args, prompt, final_prompt, flags, inputs_info, out,
                       cached_rec.get("parent"), cached_rec.get("parent_id"), cached_rec.get("depth", 0), cache_key,
                       "cached", None, cached_rec.get("request_id"), None)
     dims = identify(out)
-    rec.update({"out_sha256": cached_rec.get("out_sha256"), "final_size": dims, "seconds": 0,
-                "raw_size": cached_rec.get("raw_size")})
+    rec.update({"out_sha256": out_sha, "final_size": dims, "seconds": 0, "raw_size": cached_rec.get("raw_size"),
+                "cached_from": cached_rec.get("id")})
     note("cached: same prompt, inputs and settings as before; no image spent (--fresh renders a new sample)")
-    assets_derive(out, None, args, key)  # assets: re-derive exports/web/icons from the cached file (no quota)
+    assets_derive(out, None, args, key)  # assets: re-derive exports/web/icons (no quota; existing files are skipped)
     emit_result(out, dims, 0, preview(out), None, True, rec, warnings)
 
 

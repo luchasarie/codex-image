@@ -122,13 +122,13 @@ Generate once, then derive sizes locally (ImageMagick):
 - `codex-image --why FILE`: the prompt, flags, date, request id and parent chain behind an output (read from the PNG's embedded record, else from history).
 - `codex-image --rerun FILE --append "TEXT" [-o OUT]`: repeat that call with one more instruction. The output defaults to `name-v2.png`, then `-v3`.
 - `codex-image --history [N]`: the last N records (default 10). `--gallery [OUT.html]` builds a searchable HTML page of them.
-- `--mcp` runs the CLI as an MCP stdio server (tools `generate_image`, `image_usage`, `why_image`) for hosts that prefer tools over a shell.
+- `--mcp` runs the CLI as an MCP stdio server (tools `generate_image`, `image_usage`, `why_image`) for hosts that prefer tools over a shell. Over MCP, `output` and local `images` must be inside the server's working directory and image URLs must be public https.
 
 Every output PNG carries an AI-provenance record. Keep it: do not strip metadata from delivered images unless the user asks.
 
 ## Project style lock
 
-A `.codex-image.json` in the project (found by walking up from the working directory) appends a shared `style` block and `palette` to every prompt, adds `references` as style inputs, and sets `output_dir` and `defaults`. Use it for brand consistency across many calls. `--dry-run` shows the prompt the lock produces; `--no-style` skips it for one call. Schema and workflow: [brand-consistency.md](references/recipes/brand-consistency.md).
+A `.codex-image.json` in the project (found by walking up from the working directory) appends a shared `style` block and `palette` to every prompt, adds `references` as style inputs, and sets `output_dir` and `defaults`. Use it for brand consistency across many calls. `--dry-run` shows the prompt the lock produces; `--no-style` skips it for one call. `references` and `output_dir` must stay inside the folder holding the file (absolute paths, `..` and URLs are refused unless env `CODEX_IMAGE_STYLE_TRUST=1`). Schema and workflow: [brand-consistency.md](references/recipes/brand-consistency.md).
 
 ## Delegation
 
@@ -139,7 +139,7 @@ Image work fills a context fast: each preview is an image. When the host has sub
 | Code | Meaning | Do |
 |---|---|---|
 | 0 | ok | Check the result. |
-| 1 | failure | Read the message and hint; `--doctor` if auth or network. |
+| 1 | failure, including usage errors (bad flags) | Read the message and hint; `--doctor` if auth or network. |
 | 2 | some `-n` variants failed | Use the ones that landed; regenerate only if needed. |
 | 3 | auth | Ask the user to run `codex login` and pick "Sign in with ChatGPT". |
 | 4 | usage limit (HTTP 429) | Report the reset time and stop. |

@@ -28,4 +28,7 @@
 | Exit 4 / `E_QUOTA` | Usage limit. Report the reset time from the message and stop. |
 | Exit 5 / `E_BUDGET` | Local budget guard (`--max-per-day`, `CODEX_IMAGE_DAILY_CAP`, `CODEX_IMAGE_MAX_QUOTA_PCT`) refused. Report; the user decides whether to raise it. |
 | Exit 6 / `E_POLICY` | Content-policy refusal. Rewrite the request honestly or tell the user. |
-| `E_NETWORK`, `E_TIMEOUT`, `E_HTTP` | Retry once; with `-n`, exit 2 means only some variants failed. If it repeats, run `--doctor`. |
+| `E_NETWORK`, `E_TIMEOUT`, `E_HTTP` | The CLI already retried once where that is safe (500/503, connect failures); a reset or 502/504 may still have been billed, so check `--usage` before retrying by hand. With `-n`, exit 2 means only some variants failed. If it repeats, run `--doctor`. |
+| `raw image saved: PATH` | The image was generated but post-processing failed; the raw PNG is at PATH. Convert it yourself or fix the cause (install ImageMagick) and rerun. |
+| `… exist, skipped` / `exists (use --force)` | Exports, web files and icon sets never overwrite without `--force`. |
+| Usage error (bad flag) | Exits 1 with `E_BAD_INPUT`, not 2; exit 2 only means some `-n` variants failed. |

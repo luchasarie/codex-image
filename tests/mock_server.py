@@ -2,11 +2,13 @@
 
     srv = MockServer(); srv.start(); ... srv.url ...; srv.stop()
 
-Modes (set `srv.mode`): ok, 401, 429, policy, 500, alt_policy (every 2nd request refused).  `srv.png_size` = (w, h) of the returned PNG.
+Modes (set `srv.mode`): ok, 401, 429, policy, 500, 502, 503, flaky503 (first request 503, then ok), reset (connection
+dropped after the request was read), alt_policy (every 2nd request refused), redirect (302 to `srv.redirect_to`).  `srv.png_size` = (w, h) of the returned PNG.
 An empty `{}` POST (the doctor/usage probe) gets a 400 with the quota headers, like the real backend.
 """
 import base64
 import json
+import socket
 import struct
 import threading
 import zlib
@@ -30,6 +32,8 @@ class MockServer:
         self.png_size = (16, 9)
         self.used_percent = 11
         self.requests = []  # (path, body dict)
+        self.redirect_to = "http://127.0.0.1:9/elsewhere"
+        self.auth_headers = []  # Authorization header of every request
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -65,7 +69,20 @@ class MockServer:
                 if not body.get("prompt"):
                     return self._send(400, {"error": {"message": "missing prompt"}})
                 outer.requests.append((self.path, body))
+                outer.auth_headers.append(self.headers.get("Authorization"))
                 m = outer.mode
+                if m == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", outer.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if m == "reset":
+                    self.close_connection = True
+                    self.request.shutdown(socket.SHUT_RDWR)
+                    return
+                if m in ("502", "503") or (m == "flaky503" and len(outer.requests) == 1):
+                    return self._send(int(m[-3:]), {"error": {"message": "unavailable"}})
                 if m == "401":
                     return self._send(401, {"error": {"message": "unauthorized"}})
                 if m == "429":
