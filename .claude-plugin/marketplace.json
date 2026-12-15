@@ -1,6 +1,10 @@
 {
   "name": "codex-image",
-  "owner": { "name": "luchasarie", "url": "https://github.com/luchasarie" },
+  "description": "codex-image: gpt-image-2 image generation and editing on your ChatGPT/Codex subscription, as a skill plus CLI.",
+  "owner": {
+    "name": "luchasarie",
+    "url": "https://github.com/luchasarie"
+  },
   "plugins": [
     {
       "name": "codex-image",
