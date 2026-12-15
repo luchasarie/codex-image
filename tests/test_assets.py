@@ -182,9 +182,10 @@ class StyleLockTests(TmpCase):
         self.assertEqual(a.size, "1200x630")
 
     def test_absolute_output_untouched_and_references_added_to_inputs(self):
-        a = ns(output="/abs/x.png")
+        absolute = str(self.tmp / "abs" / "x.png")  # '/abs/x.png' is not absolute on Windows (no drive)
+        a = ns(output=absolute)
         ci.assets_prepare(a, "p")
-        self.assertEqual(a.output, "/abs/x.png")
+        self.assertEqual(a.output, absolute)
         self.assertEqual(len(a.image), 1)
 
     def test_walk_stops_at_home(self):
@@ -328,7 +329,7 @@ class OcrCheckTests(unittest.TestCase):
         ci.ASSET_RESULTS.clear()
         with mock.patch.object(ci.shutil, "which", return_value=None):
             ci.do_expect_text(Path("/x/y.png"), ns(expect_text=["a"]))
-        self.assertIn("text=unverified", ci.assets_suffix("/x/y.png"))
+        self.assertIn("text=unverified", ci.assets_suffix(Path("/x/y.png")))  # keyed by str(Path): backslashes on Windows
 
 
 class RegionTests(unittest.TestCase):

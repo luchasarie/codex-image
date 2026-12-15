@@ -906,7 +906,7 @@ def _read_embedded(path):
         return None
     exe = shutil.which("magick") or shutil.which("identify")
     if exe:
-        cmd = [exe, "identify"] if Path(exe).name == "magick" else [exe]
+        cmd = [exe, "identify"] if Path(exe).stem.lower() == "magick" else [exe]  # magick.exe on Windows
         out = subprocess.run([*cmd, "-format", "%c", f"{path}[0]"], capture_output=True, text=True, timeout=30).stdout
         if out.startswith("codex-image: "):
             obj = json.loads(out[len("codex-image: "):])
@@ -1480,7 +1480,7 @@ def find_style_file(start=None):
 
 def style_path_inside(spec, base):
     """-> resolved Path when `spec` is a relative path that stays inside `base`, else None."""
-    if not isinstance(spec, str) or not spec or spec.startswith("~") or Path(spec).is_absolute() \
+    if not isinstance(spec, str) or not spec or spec.startswith(("~", "/", "\\")) or Path(spec).is_absolute() \
             or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", spec):  # URL schemes, data:, Windows drive letters
         return None
     p = (base / spec).resolve()

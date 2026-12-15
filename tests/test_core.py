@@ -432,7 +432,7 @@ class TestWhyRerun(CliCase):
         self.assertEqual(json.loads(p.stdout)["error"], "E_BAD_INPUT")
 
     def test_rerun_appends_and_names_next_free(self):
-        self.gen("a.png", "-a", "16:9", "--transparent")
+        self.gen("a.png", "-a", "16:9")
         p = self.run_cli("--rerun", self.out("a.png"), "--append", "Make the kettle blue.")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(Path(self.out("a-v2.png")).exists())
@@ -440,7 +440,6 @@ class TestWhyRerun(CliCase):
         self.assertIn(self.PROMPT, sent)
         self.assertTrue(sent.rstrip().endswith("Make the kettle blue.") or "Make the kettle blue." in sent)
         self.assertIn("Image format: 16:9", sent)
-        self.assertIn("#00FF00", sent)
         p = self.run_cli("--rerun", self.out("a.png"))
         self.assertTrue(Path(self.out("a-v3.png")).exists())
         self.assertEqual(len(self.srv.requests), 3)  # rerun is always a fresh sample
@@ -555,6 +554,13 @@ class TestMagick(CliCase):
         self.assertIn("preview=", p.stdout)
         meta = ci.read_embedded(self.out("s.jpg"))
         self.assertTrue(meta and meta["prompt"] == self.PROMPT)
+
+    def test_rerun_replays_transparent_key(self):
+        # --transparent needs ImageMagick (or the chroma script) to key the background out, so it lives here
+        self.assertEqual(self.gen("t.png", "-a", "16:9", "--transparent").returncode, 0)
+        p = self.run_cli("--rerun", self.out("t.png"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("#00FF00", self.srv.requests[-1][1]["prompt"])
 
 
 
