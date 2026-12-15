@@ -1,0 +1,5 @@
+High-fidelity desktop website screenshot, hero section of a landing page for "Tidepool", a weekend sailing school for adult beginners.
+Layout: slim nav bar at top; headline and button on the left over a full-bleed photograph of a small sailboat heeling on bright turquoise water.
+Typography: display serif headline, grotesk body. Real readable copy: logo "Tidepool", nav "Courses  Fleet  Prices  Contact", headline "Learn to sail in two weekends", body "Small groups. Real boats. No experience needed.", button "Book a trial sail".
+Palette: navy #10243E, sand #F4EBDD, coral #FF6B4A.
+Flat screen capture, no browser chrome, no device frame, crisp pixel-aligned UI, realistic spacing.

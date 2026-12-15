@@ -1,0 +1,22 @@
+[project]
+name = "codex-image"
+version = "2.1.0"
+description = "Generate and edit images with gpt-image-2 on your ChatGPT/Codex subscription, from any agent or shell. No API key."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["gpt-image-2", "image-generation", "codex", "chatgpt", "agent-skills", "claude-code"]
+
+[project.urls]
+Homepage = "https://github.com/luchasarie/codex-image"
+
+[project.scripts]
+codex-image = "codex_image:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["codex_image"]

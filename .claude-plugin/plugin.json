@@ -1,0 +1,11 @@
+{
+  "name": "codex-image",
+  "version": "2.1.0",
+  "description": "Image generation and editing with gpt-image-2 on your ChatGPT/Codex subscription. The skill teaches prompt craft; the codex-image CLI makes the call.",
+  "author": { "name": "luchasarie", "url": "https://github.com/luchasarie" },
+  "homepage": "https://github.com/luchasarie/codex-image",
+  "repository": "https://github.com/luchasarie/codex-image",
+  "license": "MIT",
+  "keywords": ["image-generation", "gpt-image-2", "codex"],
+  "skills": "./skills/"
+}

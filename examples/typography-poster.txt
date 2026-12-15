@@ -1,0 +1,5 @@
+Swiss International Style poster. The words "WORDS", "IN", "PICTURES", "OUT" stacked on four lines, set huge in a bold grotesk sans, flush left; the first two lines in ink black #0E0E10, the last two in tangerine #FF5A1F.
+Supporting graphic: one large cobalt blue #2B59FF circle partly cropped off the right edge, a thin black diagonal arrow cutting through it.
+Off-white paper #F3EFE6, strict grid, generous whitespace, subtle print grain.
+Small line at the bottom left: "codex-image · gpt-image-2".
+Exactly this text and no other words.

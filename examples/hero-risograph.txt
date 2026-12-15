@@ -1,0 +1,4 @@
+Wide README banner illustration for an open-source command-line tool called codex-image that turns typed text prompts into pictures. Risograph print style: two-ink overlay of cobalt blue #2B59FF and fluorescent tangerine #FF5A1F on warm off-white paper #F3EFE6, visible grain, slight misregistration where the inks overlap.
+On the left third, one line of monospaced terminal text "$ codex-image" followed by a solid block cursor. From the cursor, the letters dissolve into a stream of halftone dots and loose brush marks that flow to the right and assemble into a lush little scene on the right half: a mountain lake at sunrise with a folded paper crane gliding over the water, printed like a photograph with a white border, tilted a few degrees.
+Composition: clear left-to-right flow, calm empty paper around the text, nothing touching the edges.
+Text: exactly "$ codex-image" in monospace, no other words. No logos, no watermark.
