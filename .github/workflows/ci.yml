@@ -1,0 +1,43 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    # tools=full installs ImageMagick (+ tesseract) so the magick/OCR tests run; tools=bare leaves them out so the
+    # degrade paths (no ImageMagick, no tesseract) are what gets tested. Windows uses whatever the image ships.
+    name: ${{ matrix.os }} py${{ matrix.python }} ${{ matrix.tools }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-24.04 (not -latest): python 3.9 is not published for newer images
+          - {os: ubuntu-24.04, python: "3.9", tools: full}
+          - {os: ubuntu-24.04, python: "3.13", tools: full}
+          - {os: ubuntu-24.04, python: "3.13", tools: bare}
+          - {os: macos-latest, python: "3.9", tools: bare}
+          - {os: macos-latest, python: "3.13", tools: full}
+          - {os: windows-latest, python: "3.9", tools: default}
+          - {os: windows-latest, python: "3.13", tools: default}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install ImageMagick and tesseract (Linux)
+        if: runner.os == 'Linux' && matrix.tools == 'full'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick tesseract-ocr
+      - name: Install ImageMagick and tesseract (macOS)
+        if: runner.os == 'macOS' && matrix.tools == 'full'
+        run: brew install imagemagick tesseract
+      - name: Tools on PATH
+        shell: bash
+        run: |
+          for t in magick convert tesseract; do printf '%s: ' "$t"; command -v "$t" || echo "-"; done
+      - name: Compile
+        run: python -m py_compile codex_image.py
+      - name: Unit tests (ImageMagick/tesseract-dependent tests skip when absent)
+        run: python -m unittest discover -s tests -v
