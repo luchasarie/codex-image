@@ -2111,6 +2111,8 @@ MCP_TOOLS = [
          "size": {"type": "string", "description": "Exact final pixels WxH (cover-crops locally)."},
          "preset": {"type": "string", "description": "Format preset: og, x-card, linkedin, github-social, ig-post, "
                                                        "ig-square, story, yt-thumb, slide, app-icon, favicon, a4-portrait."},
+         "export": {"type": "string", "description": "Extra crops from the same generation: comma list of WxH and/or "
+                                                      "preset names, e.g. 'ig-square,story'."},
          "n": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Independent variants (default 1)."},
          "transparent": {"type": "boolean", "description": "Transparent background (chroma key removal)."},
          "images": {"type": "array", "items": {"type": "string"},
@@ -2144,7 +2146,7 @@ def mcp_cli_args(name, a):
         if not isinstance(a.get("output"), str) or not a["output"].strip():
             raise ValueError("'output' is required")
         argv = ["-", "-o", a["output"], "--json"]  # prompt via stdin so a leading '-' can't be read as a flag
-        for key, flag in (("aspect", "-a"), ("size", "-s"), ("preset", "--preset")):
+        for key, flag in (("aspect", "-a"), ("size", "-s"), ("preset", "--preset"), ("export", "--export")):
             if a.get(key):
                 argv += [flag, str(a[key])]
         if a.get("n") not in (None, 1):

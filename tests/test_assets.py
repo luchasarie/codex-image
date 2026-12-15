@@ -513,11 +513,11 @@ class McpTests(TmpCase):
 
     def test_cli_args_mapping(self):
         argv, stdin = ci.mcp_cli_args("generate_image", {
-            "prompt": "-- a dash prompt", "output": "o.png", "aspect": "16:9", "preset": "og", "n": 3,
+            "prompt": "-- a dash prompt", "output": "o.png", "aspect": "16:9", "preset": "og", "export": "ig-square", "n": 3,
             "transparent": True, "images": ["a.png", "https://x/y.png"]})
         self.assertEqual(stdin, "-- a dash prompt")
         self.assertEqual(argv[:4], ["-", "-o", "o.png", "--json"])
-        for tok in (["-a", "16:9"], ["--preset", "og"], ["-n", "3"]):
+        for tok in (["-a", "16:9"], ["--preset", "og"], ["--export", "ig-square"], ["-n", "3"]):
             i = argv.index(tok[0])
             self.assertEqual(argv[i:i + len(tok)], tok)
         self.assertEqual([argv[i + 1] for i, t in enumerate(argv) if t == "-i"], ["a.png", "https://x/y.png"])

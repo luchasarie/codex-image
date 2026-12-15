@@ -102,7 +102,7 @@ Generate once, then derive sizes locally (ImageMagick):
 
 - **Presets**: `--preset NAME` sets the exact size and a safe-area line. `codex-image --presets` lists them (og, x-card, linkedin, github-social, ig-post, ig-square, story, yt-thumb, slide, app-icon, favicon, a4-portrait). `--preset` conflicts with `-s` and `-a`.
 - **One generation, many sizes**: `--export og,x-card,1080x1080 [--gravity north|south|east|west|center]` center-crops extra files named `<stem>-<WxH><suffix>` and prints a line for each. The CLI asks for a centered subject with margin so crops survive. Recipe: [social-pack.md](references/recipes/social-pack.md).
-- **Web**: `--web --alt "TEXT"` writes WebP at 480/960/1600 (never above the source width), AVIF when supported, prints a `<picture>` snippet with srcset, width/height, lazy loading and alt text, and saves it to `<out>.html`. Always pass `--alt`; the CLI warns without it.
+- **Web**: `--web --alt "TEXT"` writes WebP at 480/960/1600 (never above the source width), AVIF when supported, prints a `<picture>` snippet with srcset, width/height, lazy loading and alt text, and saves it to `<stem>.html` next to the output (an existing file is kept unless `--force`). Always pass `--alt`; the CLI warns without it.
 - **Icons**: `--icon-set DIR` writes favicon.ico, PNG sizes, apple-touch-icon, 192/512 icons and `site.webmanifest`, and prints the `<link>` tags. Recipe: [app-icon.md](references/recipes/app-icon.md).
 
 ## Checking results
