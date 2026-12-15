@@ -1,0 +1,548 @@
+"""Core tests: no network (a local mock server stands in for the backend).
+
+    python -m unittest discover -s tests
+"""
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(HERE))
+
+import codex_image as ci  # noqa: E402
+from mock_server import MockServer, make_png  # noqa: E402
+
+SCRIPT = str(ROOT / "codex_image.py")
+
+
+def fake_jwt():
+    def b64(o):
+        return base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")
+    claims = {"exp": int(time.time()) + 86400,
+              "https://api.openai.com/auth": {"chatgpt_plan_type": "prolite", "chatgpt_account_id": "acc-test"}}
+    return f"{b64({'alg': 'none'})}.{b64(claims)}.sig"
+
+
+class CliCase(unittest.TestCase):
+    """Fresh HOME/cache/Codex dir and a mock backend per test."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = MockServer().start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+
+    def setUp(self):
+        self.srv.mode, self.srv.png_size, self.srv.used_percent = "ok", (16, 9), 11
+        self.srv.requests.clear()
+        self.tmp = Path(tempfile.mkdtemp(prefix="ci-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "codex").mkdir()
+        (self.tmp / "codex/auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": fake_jwt()}}))
+        self.cache = self.tmp / "cache"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "XDG_"))}
+        self.env.update({"HOME": str(self.tmp), "USERPROFILE": str(self.tmp), "XDG_CACHE_HOME": str(self.cache),
+                         "XDG_CONFIG_HOME": str(self.tmp / "config"), "CODEX_HOME": str(self.tmp / "codex"),
+                         "CODEX_IMAGE_BASE_URL": self.srv.url, "CODEX_IMAGE_RETRY_DELAY": "0",
+                         "PYTHONIOENCODING": "utf-8"})
+
+    def run_cli(self, *args, env=None, stdin=None):
+        e = dict(self.env, **(env or {}))
+        p = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, env=e, input=stdin,
+                           cwd=str(self.tmp), encoding="utf-8", timeout=120)
+        return p
+
+    def out(self, name="a.png"):
+        return str(self.tmp / name)
+
+    def history(self):
+        f = self.cache / "codex-image/history.jsonl"
+        return [json.loads(line) for line in f.read_text(encoding="utf-8").splitlines()] if f.exists() else []
+
+    PROMPT = "A copper kettle on a windowsill in soft morning light, steam rising, shallow depth of field, calm mood"
+
+    def gen(self, name="a.png", *extra, env=None):
+        return self.run_cli(self.PROMPT, "-o", self.out(name), *extra, env=env)
+
+
+class TestRecordAndOutput(CliCase):
+    def test_record_has_full_fields_and_quota_on_line(self):
+        p = self.gen("a.png", "-a", "16:9")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("quota=11%", p.stdout)
+        rec = self.history()[-1]
+        for k in ("id", "ts", "version", "prompt", "final_prompt", "flags", "inputs", "out", "out_sha256", "raw_size",
+                  "final_size", "seconds", "request_id", "quota", "parent", "depth", "status", "error",
+                  "api_equiv_usd", "cache_key"):
+            self.assertIn(k, rec)
+        self.assertEqual(len(rec["id"]), 8)
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual(rec["request_id"], "req-test-1")
+        self.assertEqual(rec["quota"]["x-codex-plan-type"], "prolite")
+        self.assertEqual(rec["prompt"], self.PROMPT)
+        self.assertIn("Image format", rec["final_prompt"])
+        self.assertEqual(rec["out_sha256"], ci.sha256_file(self.out()))
+
+    def test_json_output(self):
+        p = self.gen("a.png", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        obj = json.loads(p.stdout)
+        self.assertEqual((obj["width"], obj["height"]), (16, 9))
+        self.assertEqual(obj["quota_pct"], 11)
+        self.assertFalse(obj["cached"])
+        self.assertEqual(obj["request_id"], "req-test-1")
+        self.assertIsInstance(obj["warnings"], list)
+        self.assertEqual(len(obj["id"]), 8)
+
+    def test_embedded_chunk_roundtrip_in_output(self):
+        self.assertEqual(self.gen().returncode, 0)
+        meta = ci.read_embedded(self.out())
+        self.assertEqual(meta["prompt"], self.PROMPT)
+        self.assertEqual(meta["id"], self.history()[-1]["id"])
+        self.assertEqual(meta["depth"], 0)
+        raw = Path(self.out()).read_bytes()
+        self.assertIn(b"Softwarecodex-image 3.0.0", raw.replace(b"\0", b""))
+        self.assertIn(b"trainedAlgorithmicMedia", raw)
+
+    def test_history_cmd(self):
+        self.gen()
+        p = self.run_cli("--history", "5")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("a.png", p.stdout)
+        self.assertIn("A copper kettle", p.stdout)
+        j = json.loads(self.run_cli("--history", "--json").stdout)
+        self.assertEqual(len(j), 1)
+
+    def test_aspect_drift_warning(self):
+        p = self.gen("a.png", "-a", "1:1")
+        self.assertIn("aspect drift: got 1.78, asked 1.00", p.stderr)
+        j = json.loads(self.gen("b.png", "-a", "1:1", "--json", "--fresh").stdout)
+        self.assertTrue(any("aspect drift" in w for w in j["warnings"]))
+
+    def test_quiet_silences_stderr_but_json_keeps_warnings(self):
+        p = self.run_cli("ok", "-o", self.out(), "--quiet", "--json")
+        self.assertEqual(p.stderr, "")
+        self.assertTrue(any("lint" in w for w in json.loads(p.stdout)["warnings"]))
+
+    def test_heartbeat(self):
+        p = self.gen("a.png", env={"CODEX_IMAGE_HEARTBEAT": "0.05"})
+        # response is instant, so only check the quiet path is silent and the normal path ran
+        self.assertEqual(p.returncode, 0)
+        q = self.gen("b.png", "--quiet", env={"CODEX_IMAGE_HEARTBEAT": "0.01"})
+        self.assertNotIn("rendering", q.stderr)
+
+
+class TestExitCodes(CliCase):
+    def check(self, mode, code, err):
+        self.srv.mode = mode
+        p = self.gen("a.png", "--json")
+        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+        obj = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(obj["error"], err)
+        self.assertTrue(obj["hint"])
+        self.assertEqual(obj["exit_code"], code)
+        return obj
+
+    def test_auth(self):
+        self.check("401", 3, "E_AUTH")
+
+    def test_quota_429_has_reset(self):
+        obj = self.check("429", 4, "E_QUOTA")
+        self.assertIn("resets", obj["message"])
+
+    def test_policy(self):
+        self.check("policy", 6, "E_POLICY")
+
+    def test_server_error(self):
+        self.check("500", 1, "E_HTTP")
+
+    def test_error_record_written(self):
+        self.srv.mode = "429"
+        self.gen()
+        rec = self.history()[-1]
+        self.assertEqual((rec["status"], rec["error"]), ("error", "E_QUOTA"))
+        self.assertEqual(rec["quota"]["x-codex-primary-used-percent"], "11")
+
+    def test_some_variants_failed_exit_2(self):
+        self.srv.mode = "alt_policy"
+        p = self.gen("v.png", "-n", "2")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertEqual(len(p.stdout.strip().splitlines()), 1)
+
+    def test_all_failed_text_error(self):
+        self.srv.mode = "401"
+        p = self.gen()
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("hint:", p.stderr)
+
+    def test_bad_input_exit_1_json(self):
+        p = self.run_cli("x", "-o", self.out(), "-n", "9", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(json.loads(p.stdout)["error"], "E_BAD_INPUT")
+
+
+class TestBudget(CliCase):
+    def test_daily_cap_refuses_before_sending(self):
+        self.assertEqual(self.gen("a.png", "--max-per-day", "1").returncode, 0)
+        n = len(self.srv.requests)
+        p = self.gen("b.png", "--max-per-day", "1", "--json", "--fresh")
+        self.assertEqual(p.returncode, 5, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["error"], "E_BUDGET")
+        self.assertEqual(len(self.srv.requests), n)
+
+    def test_daily_cap_env_counts_n(self):
+        p = self.gen("c.png", "-n", "3", env={"CODEX_IMAGE_DAILY_CAP": "2"})
+        self.assertEqual(p.returncode, 5)
+        self.assertEqual(self.srv.requests, [])
+
+    def test_cached_hits_are_free(self):
+        self.gen("a.png")
+        p = self.gen("a.png", "--max-per-day", "1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("cached", p.stdout)
+
+    def test_quota_ceiling(self):
+        self.gen("a.png")  # records quota 11%
+        p = self.gen("b.png", "--fresh", env={"CODEX_IMAGE_MAX_QUOTA_PCT": "10"})
+        self.assertEqual(p.returncode, 5)
+        self.assertIn("quota ceiling", p.stderr)
+        self.assertEqual(self.gen("b.png", "--fresh", env={"CODEX_IMAGE_MAX_QUOTA_PCT": "50"}).returncode, 0)
+
+
+class TestDedupe(CliCase):
+    def test_rerun_same_command_is_free(self):
+        self.gen("a.png")
+        self.assertEqual(len(self.srv.requests), 1)
+        p = self.gen("a.png")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("cached", p.stdout)
+        self.assertEqual(len(self.srv.requests), 1)
+        self.assertEqual(self.history()[-1]["status"], "cached")
+
+    def test_cached_copy_to_new_path_and_json(self):
+        self.gen("a.png")
+        p = self.gen("b.png", "--json")
+        obj = json.loads(p.stdout)
+        self.assertTrue(obj["cached"])
+        self.assertEqual(Path(self.out("a.png")).read_bytes(), Path(self.out("b.png")).read_bytes())
+        self.assertEqual(len(self.srv.requests), 1)
+
+    def test_fresh_bypasses(self):
+        self.gen("a.png")
+        p = self.gen("a.png", "--fresh", "--force")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("cached", p.stdout)
+        self.assertEqual(len(self.srv.requests), 2)
+
+    def test_changed_file_is_not_a_hit(self):
+        self.gen("a.png")
+        Path(self.out("a.png")).write_bytes(make_png(4, 4))
+        self.assertNotIn("cached", self.gen("b.png").stdout)
+
+    def test_n_gt_1_never_cached(self):
+        self.gen("a.png", "-n", "2")
+        self.gen("a.png", "-n", "2", "--force")
+        self.assertEqual(len(self.srv.requests), 4)
+
+
+class TestAllowlist(CliCase):
+    def test_foreign_host_refused(self):
+        p = self.gen("a.png", env={"CODEX_IMAGE_BASE_URL": "https://evil.example.com/backend-api/codex"})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("refusing to send your Codex login", p.stderr)
+
+    def test_plain_http_foreign_refused(self):
+        p = self.run_cli("--usage", env={"CODEX_IMAGE_BASE_URL": "http://chatgpt.com/x"})
+        self.assertEqual(p.returncode, 1)
+
+    def test_check_function(self):
+        old = ci.BASE_URL
+        try:
+            ci.BASE_URL = "https://chatgpt.com/backend-api/codex"
+            ci.check_endpoint()
+            ci.BASE_URL = "http://localhost:9/x"
+            ci.check_endpoint()
+            ci.BASE_URL = "https://chatgpt.com.evil.io/x"
+            with self.assertRaises(ci.CliError):
+                ci.check_endpoint()
+            os.environ["CODEX_IMAGE_ALLOW_ANY_HOST"] = "1"
+            try:
+                ci.check_endpoint()
+            finally:
+                del os.environ["CODEX_IMAGE_ALLOW_ANY_HOST"]
+        finally:
+            ci.BASE_URL = old
+
+
+class TestLintAndDryRun(CliCase):
+    def lint(self, prompt, ratio=None, transparent=False, key_given=False):
+        return ci.lint_prompt(prompt, ratio, transparent, key_given)
+
+    LONG = "A calm morning scene with a copper kettle on a wooden table beside a window, soft light, quiet mood"
+
+    def codes(self, *a, **k):
+        return [c for c, _ in self.lint(*a, **k)[0]]
+
+    def test_filler(self):
+        self.assertIn("filler", self.codes(self.LONG + ", 8k masterpiece"))
+        self.assertNotIn("filler", self.codes(self.LONG))
+
+    def test_shape_conflict(self):
+        from fractions import Fraction
+        self.assertIn("shape", self.codes(self.LONG + ", vertical portrait", Fraction(16, 9)))
+        self.assertIn("shape", self.codes(self.LONG + ", wide landscape", Fraction(9, 16)))
+        self.assertNotIn("shape", self.codes(self.LONG + ", vertical portrait", Fraction(9, 16)))
+
+    def test_long_quote_and_short(self):
+        self.assertIn("quote", self.codes(self.LONG + ' reading "one two three four five six seven eight nine"'))
+        self.assertIn("short", self.codes("a red cup"))
+
+    def test_transparent_background_wording(self):
+        self.assertIn("transparent-bg", self.codes(self.LONG + " with a sunset sky background", transparent=True))
+
+    def test_green_switches_key(self):
+        lints, switch = self.lint(self.LONG + " with a green frog", transparent=True)
+        self.assertTrue(switch)
+        self.assertFalse(self.lint(self.LONG + " with a green frog", transparent=True, key_given=True)[1])
+        self.assertFalse(self.lint(self.LONG + " with a green frog", transparent=False)[1])
+
+    def test_ignore_env(self):
+        os.environ["CODEX_IMAGE_LINT_IGNORE"] = "short,filler"
+        try:
+            self.assertEqual(self.codes("8k cup"), [])
+        finally:
+            del os.environ["CODEX_IMAGE_LINT_IGNORE"]
+
+    def test_dry_run_no_network_no_token(self):
+        (self.tmp / "codex/auth.json").unlink()
+        p = self.run_cli("8k cup of a green leaf", "-a", "16:9", "--transparent", "--dry-run",
+                         env={"CODEX_IMAGE_BASE_URL": "http://127.0.0.1:1"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Image format: 16:9", p.stdout)
+        self.assertIn("#FF00FF", p.stdout)
+        self.assertIn("codex-image: lint: filler words", p.stderr)
+        self.assertIn("codex-image: lint: prompt is", p.stderr)
+        self.assertEqual(self.srv.requests, [])
+
+    def test_dry_run_json(self):
+        p = self.run_cli("short", "--dry-run", "--json")
+        obj = json.loads(p.stdout)
+        self.assertEqual(obj["final_prompt"], "short")
+        self.assertTrue(obj["warnings"])
+
+    def test_dry_run_needs_prompt(self):
+        self.assertEqual(self.run_cli("--dry-run").returncode, 2)
+
+    def test_positional_usage_is_a_prompt(self):
+        p = self.run_cli("usage", "--dry-run", "--quiet")
+        self.assertEqual(p.stdout.strip(), "usage")
+
+
+class TestPngChunk(unittest.TestCase):
+    def test_roundtrip_and_valid_png(self):
+        png = make_png(5, 3)
+        meta = {"id": "abcd1234", "prompt": "héllo ✓", "depth": 2, "flags": {"aspect": "1:1"}}
+        out = ci.embed_png_bytes(png, meta)
+        self.assertEqual(ci.png_size(out), (5, 3))
+        types = [t for t, _ in ci.png_chunks(out)]
+        self.assertEqual(types[-1], b"IEND")
+        self.assertEqual(types.count(b"iTXt"), 1)
+        self.assertEqual(types.count(b"tEXt"), 2)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "x.png")
+            f.write_bytes(out)
+            self.assertEqual(ci.read_embedded(f), meta)
+            # embedding twice replaces, not duplicates
+            ci.embed_png(f, dict(meta, depth=3))
+            self.assertEqual(ci.read_embedded(f)["depth"], 3)
+            self.assertEqual([t for t, _ in ci.png_chunks(f.read_bytes())].count(b"iTXt"), 1)
+
+    def test_crc_is_valid(self):
+        import binascii
+        import struct
+        out = ci.embed_png_bytes(make_png(2, 2), {"id": "x"})
+        pos = 8
+        while pos < len(out):
+            length, t = struct.unpack(">I4s", out[pos:pos + 8])
+            data = out[pos + 8:pos + 8 + length]
+            crc = struct.unpack(">I", out[pos + 8 + length:pos + 12 + length])[0]
+            self.assertEqual(crc, binascii.crc32(t + data) & 0xFFFFFFFF)
+            pos += 12 + length
+
+    def test_non_png_untouched(self):
+        self.assertEqual(ci.embed_png_bytes(b"GIF89a", {"id": "x"}), b"GIF89a")
+
+
+class TestWhyRerun(CliCase):
+    def test_why_embedded(self):
+        self.gen("a.png", "-a", "16:9")
+        p = self.run_cli("--why", self.out("a.png"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(self.PROMPT, p.stdout)
+        self.assertIn("req-test-1", p.stdout)
+        j = json.loads(self.run_cli("--why", self.out("a.png"), "--json").stdout)
+        self.assertEqual(j["flags"]["aspect"], "16:9")
+        self.assertEqual(j["depth"], 0)
+        self.assertIn("Image format", j["final_prompt"])
+
+    def test_why_falls_back_to_history_by_sha(self):
+        self.gen("a.png")
+        shutil.copy(self.out("a.png"), self.out("plain.png"))
+        # strip the chunk by re-encoding the raw pixels into a bare PNG with the same sha-less content
+        Path(self.out("bare.png")).write_bytes(make_png(16, 9))
+        self.assertNotEqual(self.run_cli("--why", self.out("bare.png")).returncode, 0)
+        rec = self.history()[-1]
+        # a file whose sha is in history but with no chunk: fake it by rewriting the record's sha
+        bare_sha = ci.sha256_file(self.out("bare.png"))
+        hist = self.cache / "codex-image/history.jsonl"
+        rec["out_sha256"] = bare_sha
+        hist.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        j = json.loads(self.run_cli("--why", self.out("bare.png"), "--json").stdout)
+        self.assertEqual(j["source"], "history")
+        self.assertEqual(j["prompt"], self.PROMPT)
+
+    def test_why_unknown_file_errors(self):
+        Path(self.out("z.png")).write_bytes(make_png(3, 3))
+        p = self.run_cli("--why", self.out("z.png"), "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(json.loads(p.stdout)["error"], "E_BAD_INPUT")
+
+    def test_rerun_appends_and_names_next_free(self):
+        self.gen("a.png", "-a", "16:9", "--transparent")
+        p = self.run_cli("--rerun", self.out("a.png"), "--append", "Make the kettle blue.")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(Path(self.out("a-v2.png")).exists())
+        sent = self.srv.requests[-1][1]["prompt"]
+        self.assertIn(self.PROMPT, sent)
+        self.assertTrue(sent.rstrip().endswith("Make the kettle blue.") or "Make the kettle blue." in sent)
+        self.assertIn("Image format: 16:9", sent)
+        self.assertIn("#00FF00", sent)
+        p = self.run_cli("--rerun", self.out("a.png"))
+        self.assertTrue(Path(self.out("a-v3.png")).exists())
+        self.assertEqual(len(self.srv.requests), 3)  # rerun is always a fresh sample
+
+    def test_rerun_explicit_output(self):
+        self.gen("a.png")
+        self.assertEqual(self.run_cli("--rerun", self.out("a.png"), "-o", self.out("other.png")).returncode, 0)
+        self.assertTrue(Path(self.out("other.png")).exists())
+
+    def test_edit_chain_parent_depth_and_drift_warning(self):
+        self.gen("g0.png")
+        names = ["g0.png"]
+        last = None
+        for i in range(1, 4):
+            p = self.run_cli("edit the kettle to be blue, keep everything else the same as the source image", "-o",
+                             self.out(f"g{i}.png"), "-i", self.out(names[-1]), "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            last = json.loads(p.stdout)
+            names.append(f"g{i}.png")
+            rec = self.history()[-1]
+            self.assertEqual(rec["depth"], i)
+            self.assertEqual(rec["parent"], ci.sha256_file(self.out(f"g{i - 1}.png")))
+        self.assertTrue(any("edit drift: 3rd edit of an edit" in w for w in last["warnings"]))
+        why = json.loads(self.run_cli("--why", self.out("g3.png"), "--json").stdout)
+        self.assertEqual(len(why["chain"]), 3)
+        self.assertEqual(self.srv.requests[-1][0], "/images/edits")
+
+
+class TestUsageDoctor(CliCase):
+    def test_usage_live(self):
+        self.gen("a.png")
+        self.gen("a.png")  # cached hit
+        p = self.run_cli("--usage")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("prolite", p.stdout)
+        self.assertIn("11% used of a 7d window", p.stdout)
+        self.assertIn("all time 1", p.stdout)
+        self.assertIn("cached hits: 1", p.stdout)
+        self.assertIn("API-equivalent: $0.21 (estimate, 1 × $0.211)", p.stdout)
+        j = json.loads(self.run_cli("--usage", "--json").stdout)
+        self.assertTrue(j["live"])
+        self.assertEqual(j["quota"]["primary"]["window_minutes"], 10080)
+        self.assertEqual(j["ledger"]["all_time"], 1)
+        self.assertEqual(len(j["ledger"]["daily_14"]), 14)
+
+    def test_usage_price_override(self):
+        self.gen("a.png")
+        p = self.run_cli("--usage", env={"CODEX_IMAGE_API_PRICE": "0.5"})
+        self.assertIn("$0.50 (estimate, 1 × $0.5)", p.stdout)
+
+    def test_usage_offline(self):
+        self.gen("a.png")
+        p = self.run_cli("--usage", env={"CODEX_IMAGE_BASE_URL": "http://127.0.0.1:1"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("local ledger only", p.stdout)
+        self.assertIn("last known: 11%", p.stdout)
+        j = json.loads(self.run_cli("--usage", "--json", env={"CODEX_IMAGE_BASE_URL": "http://127.0.0.1:1"}).stdout)
+        self.assertFalse(j["live"])
+        self.assertTrue(j["offline_reason"])
+
+    def test_usage_without_login(self):
+        (self.tmp / "codex/auth.json").unlink()
+        p = self.run_cli("--usage")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("not logged in", p.stdout)
+
+    def test_sparkline(self):
+        self.assertEqual(ci.sparkline([0, 0]), "▁▁")
+        s = ci.sparkline([0, 1, 7])
+        self.assertEqual((s[0], s[-1]), ("▁", "█"))
+
+    def test_doctor_json_and_skills(self):
+        for d, v in ((".claude/skills", "3.0.0"), (".cursor/skills", "2.1.0")):
+            sk = self.tmp / d / "codex-image"
+            sk.mkdir(parents=True)
+            body = f'---\nname: codex-image\nmetadata:\n  version: "{v}"\n---\nbody\n'
+            (sk / "SKILL.md").write_text(body)
+        p = self.run_cli("--doctor", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        j = json.loads(p.stdout)
+        self.assertTrue(j["ready"])
+        names = {c["name"] for c in j["checks"]}
+        self.assertTrue({"login", "ImageMagick", "tesseract", "endpoint", "quota", "skill"} <= names)
+        skills = [c for c in j["checks"] if c["name"] == "skill"]
+        self.assertEqual(sorted(c["status"] for c in skills), ["ok", "warn"])
+        text = self.run_cli("--doctor").stdout
+        self.assertIn("quota: Codex usage window: plan prolite, 11% of 7d used", text)
+        self.assertTrue(text.strip().endswith("ready"))
+
+    def test_doctor_not_ready_without_login(self):
+        (self.tmp / "codex/auth.json").unlink()
+        self.assertEqual(self.run_cli("--doctor").returncode, 3)
+
+    def test_skill_version_parsing(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "SKILL.md")
+            f.write_text("---\nname: x\nmetadata: {version: '1.2.3'}\n---\n")
+            self.assertEqual(ci.skill_version(f), "1.2.3")
+            f.write_text("---\nname: x\n---\nversion: 9\n")
+            self.assertIsNone(ci.skill_version(f))
+
+
+@unittest.skipUnless(shutil.which("magick") or shutil.which("convert"), "ImageMagick not installed")
+class TestMagick(CliCase):
+    def test_exact_size_keeps_chunk_and_jpg_comment(self):
+        p = self.gen("s.png", "-s", "320x180")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("320x180", p.stdout)
+        self.assertEqual(ci.read_embedded(self.out("s.png"))["prompt"], self.PROMPT)
+        p = self.gen("s.jpg", "-s", "320x180")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("preview=", p.stdout)
+        meta = ci.read_embedded(self.out("s.jpg"))
+        self.assertTrue(meta and meta["prompt"] == self.PROMPT)
+
+
+if __name__ == "__main__":
+    unittest.main()

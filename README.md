@@ -144,10 +144,13 @@ Restart the agent session afterwards so it loads the skill.
 
 ```console
 $ codex-image --doctor
-codex-image 2.1.0
+codex-image 3.0.0
 ok    login: ChatGPT token in ~/.codex/auth.json (plan: plus)
 ok    ImageMagick: /usr/bin/magick
+ok    tesseract: /usr/bin/tesseract
 ok    endpoint: https://chatgpt.com/backend-api/codex reachable, auth accepted
+ok    quota: Codex usage window: plan plus, 11% of 7d used, resets Tue 2026-12-22 14:03 (in 3d 4h)
+ok    skill: ~/.claude/skills/codex-image: version 3.0.0
 ready
 ```
 
@@ -219,29 +222,51 @@ codex-image --doctor                                # setup check, no image
 | `-i, --image` | Input image: a path, URL or data URL. Repeat it for up to 16 images. Switches to the edits endpoint |
 | `-n` | Independent variants, run in parallel (1–8) |
 | `--transparent` | Generate on a flat chroma-key color and remove it (PNG/WebP) |
-| `--key-color` | Chroma-key color for `--transparent` (default `#00ff00`; use `#ff00ff` for green subjects) |
+| `--key-color` | Chroma-key color for `--transparent` (default `#00ff00`; switches to `#ff00ff` on its own when the prompt has green-subject words and you didn't set it) |
 | `--no-format-line` | Don't add the aspect-ratio line to the prompt |
 | `--force` | Overwrite existing files (by default it refuses) |
 | `--timeout` | Seconds per request (default 300) |
-| `--doctor` | Check login, ImageMagick and the endpoint, then exit |
+| `--doctor` | Check login, ImageMagick, tesseract, endpoint, quota and installed skills, then exit |
+| `--usage` | Show the Codex usage window (live, free) and your local ledger: images today / 7 / 30 days, a 14-day sparkline, cached hits and an API-equivalent estimate |
+| `--history [N]` | The last N (default 10) generations: id, date, status, seconds, path, start of the prompt |
+| `--why FILE` | Show how a file was made: prompt, flags, date, request id and the parent chain. Reads the PNG chunk, falls back to the history |
+| `--rerun FILE [--append TEXT] [-o OUT]` | Repeat the call that made FILE (a fresh sample), optionally with more prompt text. Writes `name-v2.png`, `-v3`… |
+| `--dry-run` | Print the exact final prompt and the lint warnings. No network, no login read |
+| `--json` | One JSON object per image (or error) on stdout: `path width height seconds preview request_id quota_pct cached warnings id`. Also works with `--usage`, `--doctor`, `--why`, `--history` |
+| `--quiet` | Silence the heartbeat, lint and warnings on stderr (they stay in `--json`) |
+| `--fresh` | Skip the dedupe cache and render a new sample |
+| `--max-per-day N` | Refuse (exit 5) when N images were already made in the last 24 h |
 | `--version` | Print the version |
 
 **Output:** one line per image on stdout:
 
 ```text
-/abs/path/hero.png  1914x822  27s  preview=~/.cache/codex-image/previews/hero-3c509005.jpg
+/abs/path/hero.png  1914x822  27s  preview=~/.cache/codex-image/previews/hero-3c509005.jpg  quota=11%
 ```
 
-**Exit codes:** `0` ok · `1` failure · `2` some `-n` variants failed · `3` auth problem.
+`quota=` is the primary Codex usage window the backend reports with every response. That window may be shared with your Codex use; it is not an image count. A repeat of an identical call (same final prompt, inputs and settings, `-n 1`) is served from the dedupe cache and prints `cached` instead of the seconds, spending nothing.
 
-**History:** every call is appended to `~/.cache/codex-image/history.jsonl` with the final prompt, inputs, sizes, timing and request ID, so you can find the prompt that made any file.
+**Exit codes:** `0` ok · `1` failure · `2` some `-n` variants failed · `3` auth · `4` usage limit (HTTP 429) · `5` local budget guard refused · `6` content-policy refusal. With `--json`, errors are `{"error": "E_QUOTA", "message": …, "hint": …, "exit_code": 4}` on stdout. Codes: `E_AUTH E_QUOTA E_BUDGET E_POLICY E_NETWORK E_TIMEOUT E_BAD_INPUT E_HTTP E_INTERNAL`.
+
+**History:** every image is appended to `~/.cache/codex-image/history.jsonl`: id, prompt, final prompt, flags, input hashes, output hash, sizes, timing, request id, all `x-codex-*` quota headers, parent/depth for edit chains, status and error code. Each PNG also carries the same provenance in an `iTXt` chunk (`codex-image`) plus `Software` and `DigitalSourceType` text chunks; JPEG/WebP get a comment via ImageMagick.
+
+**Prompt lint:** warnings on stderr as `codex-image: lint: …` for filler words, a shape that fights the aspect, quoted text over 8 words, prompts under 15 words and background wording with `--transparent`. Silence codes with `CODEX_IMAGE_LINT_IGNORE=filler,short` (codes: `filler shape quote short transparent-bg green`). Other warnings: `aspect drift: got 1.33, asked 1.78` when the returned shape is off by more than 8 %, and `edit drift` on the 3rd edit of an edit.
+
+**Budget guard:** `--max-per-day N` / `CODEX_IMAGE_DAILY_CAP` count non-cached images in the last 24 h (`-n` counts n). `CODEX_IMAGE_MAX_QUOTA_PCT` refuses when the last known primary usage is at or above the value. Both refuse before sending, exit 5.
+
+**Security:** the bearer token is only sent to `https://chatgpt.com` (and `http://127.0.0.1` / `localhost` for tests). Any other `CODEX_IMAGE_BASE_URL` is refused unless `CODEX_IMAGE_ALLOW_ANY_HOST=1`.
 
 **Environment:**
 
 | Variable | Default | Use |
 |---|---|---|
 | `CODEX_HOME` | `~/.codex` | Where `auth.json` lives |
-| `CODEX_IMAGE_BASE_URL` | `https://chatgpt.com/backend-api/codex` | Override the endpoint |
+| `CODEX_IMAGE_BASE_URL` | `https://chatgpt.com/backend-api/codex` | Override the endpoint (host allowlist applies) |
+| `CODEX_IMAGE_ALLOW_ANY_HOST` | unset | `1` lets the token go to a non-chatgpt.com host |
+| `CODEX_IMAGE_DAILY_CAP` | unset | Same as `--max-per-day` |
+| `CODEX_IMAGE_MAX_QUOTA_PCT` | unset | Refuse when the last known usage is at or above this percent |
+| `CODEX_IMAGE_API_PRICE` | `0.211` | USD per image for the "API-equivalent" estimate in `--usage` |
+| `CODEX_IMAGE_LINT_IGNORE` | unset | Comma list of lint codes to silence |
 | `XDG_CACHE_HOME` | `~/.cache` | History log and previews |
 
 ## What the backend does
