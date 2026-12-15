@@ -596,7 +596,7 @@ def finalize(raw, dst, exact, transparent, key, meta=None, keep=None):
             if transparent and dst.suffix.lower() in (".jpg", ".jpeg"):
                 note("JPEG has no alpha; transparency flattened onto white")
             magick(cur, *(["-background", "white", "-alpha", "remove"] if dst.suffix.lower() in (".jpg", ".jpeg") else []),
-                   *(["-set", "comment", "codex-image: " + compact_json(meta)] if meta else []),
+                   *(["-set", "comment", ("codex-image: " + compact_json(meta)).replace("%", "%%")] if meta else []),
                    "-quality", "92", dst)
 
 
